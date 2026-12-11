@@ -1,0 +1,44 @@
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Python environments, bytecode, and test/tool caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Generated logs and temporary files
+logs/
+backend/logs/
+*.log
+*.tmp
+*.temp
+*.swp
+*~
+
+# Frontend dependencies and build outputs
+node_modules/
+.next/
+out/
+coverage/
+dist/
+build/
+.turbo/
+
+# IDE and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
