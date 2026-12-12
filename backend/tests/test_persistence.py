@@ -12,6 +12,7 @@ from services.persistence import (
     PersistenceError,
     SQLiteDatabase,
     _create_schema_v1,
+    _harden_execution_status_v2,
 )
 from shared.contracts import AuditActorType, AuditEvent, AuditEventType
 
@@ -45,15 +46,23 @@ class SQLiteMigrationTests(unittest.TestCase):
             database = SQLiteDatabase(path)
             try:
                 with database.transaction(write=False) as connection:
-                    self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
+                    self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
                     self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                     self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+                    tables = {
+                        row["name"]
+                        for row in connection.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'table'"
+                        ).fetchall()
+                    }
                     triggers = {
                         row["name"]
                         for row in connection.execute(
                             "SELECT name FROM sqlite_master WHERE type = 'trigger'"
                         ).fetchall()
                     }
+                self.assertIn("operation_executions", tables)
+                self.assertIn("workflow_checkpoints", tables)
                 self.assertIn("action_executions_valid_transition", triggers)
                 self.assertIn("action_executions_no_delete", triggers)
             finally:
@@ -66,7 +75,7 @@ class SQLiteMigrationTests(unittest.TestCase):
             database = SQLiteDatabase(path)
             try:
                 with database.transaction(write=False) as connection:
-                    self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
+                    self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
                     row = connection.execute(
                         "SELECT metadata_json FROM investigations WHERE investigation_id = ?",
                         (investigation_id,),
@@ -82,6 +91,44 @@ class SQLiteMigrationTests(unittest.TestCase):
                     )
             finally:
                 database.close()
+
+    def test_existing_version_two_upgrades_to_three_and_repeated_init_is_idempotent(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "version-two.sqlite3"
+            investigation_id, metadata_json = create_version_one_database(path)
+            connection = sqlite3.connect(path, isolation_level=None)
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                _harden_execution_status_v2(connection)
+                connection.execute("PRAGMA user_version = 2")
+                connection.commit()
+            finally:
+                connection.close()
+
+            for _ in range(2):
+                database = SQLiteDatabase(path)
+                try:
+                    with database.transaction(write=False) as conn:
+                        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+                        self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                        self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+                        row = conn.execute(
+                            "SELECT metadata_json FROM investigations WHERE investigation_id = ?",
+                            (investigation_id,),
+                        ).fetchone()
+                        self.assertEqual(row["metadata_json"], metadata_json)
+                        tables = {
+                            r["name"]
+                            for r in conn.execute(
+                                "SELECT name FROM sqlite_master WHERE type = 'table'"
+                            ).fetchall()
+                        }
+                        self.assertIn("operation_executions", tables)
+                        self.assertIn("workflow_checkpoints", tables)
+                finally:
+                    database.close()
 
 
     def test_failed_migration_rolls_back_its_changes_and_keeps_version_one_data(self) -> None:
@@ -237,3 +284,55 @@ class SQLiteConcurrencyTests(unittest.TestCase):
             finally:
                 second_database.close()
                 first_database.close()
+
+    def test_concurrent_workflow_checkpoint_updates_preserve_integrity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "checkpoints.sqlite3"
+            first_db = SQLiteDatabase(path)
+            second_db = SQLiteDatabase(path)
+            investigation_id = str(uuid4())
+            with first_db.transaction() as connection:
+                connection.execute(
+                    "INSERT INTO investigations VALUES (?, 'EXECUTING', 1, '{}', 'now')",
+                    (investigation_id,),
+                )
+
+            def write_checkpoint(db: SQLiteDatabase, idx: int) -> None:
+                with db.transaction() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_checkpoints (
+                            investigation_id, run_id, status, cancelled, cancellation_reason,
+                            state_json, updated_at
+                        ) VALUES (?, ?, 'EXECUTING', 0, NULL, ?, ?)
+                        ON CONFLICT(investigation_id) DO UPDATE SET
+                            run_id = excluded.run_id,
+                            state_json = excluded.state_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (investigation_id, f"run-{idx}", f'{{"step":{idx}}}', f"t-{idx}"),
+                    )
+
+            try:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [
+                        pool.submit(
+                            write_checkpoint,
+                            first_db if i % 2 == 0 else second_db,
+                            i,
+                        )
+                        for i in range(8)
+                    ]
+                    for f in futures:
+                        f.result(timeout=5)
+                with first_db.transaction(write=False) as conn:
+                    row = conn.execute(
+                        "SELECT count(*) AS cnt FROM workflow_checkpoints WHERE investigation_id = ?",
+                        (investigation_id,),
+                    ).fetchone()
+                    self.assertEqual(row["cnt"], 1)
+                    self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                    self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            finally:
+                second_db.close()
+                first_db.close()

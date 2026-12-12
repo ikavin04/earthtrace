@@ -21,6 +21,7 @@ htmlcov/
 # Generated logs and temporary files
 logs/
 backend/logs/
+backend/data/satellite/
 *.log
 *.tmp
 *.temp

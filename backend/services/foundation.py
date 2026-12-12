@@ -19,6 +19,8 @@ from .evidence_policy_validator import EvidencePolicyValidator
 from .human_review import HumanReviewService, ReviewerAuthenticator
 from .investigation_state import InvestigationStateMachine
 from .persistence import DEFAULT_DATABASE_PATH, SQLiteDatabase
+from .reliability_supervisor import ReliabilitySupervisor
+from .security_policy_supervisor import SecurityPolicySupervisor
 
 
 class EarthTraceFoundation:
@@ -47,6 +49,12 @@ class EarthTraceFoundation:
             reviewer_authenticator=reviewer_authenticator,
         )
         self.validator = EvidencePolicyValidator(self.ledger, self.approvals)
+        self.reliability = ReliabilitySupervisor(database=self.database, audit=self.audit)
+        self.security = SecurityPolicySupervisor(
+            database=self.database,
+            audit=self.audit,
+            approval_service=self.approvals,
+        )
 
     def create_investigation(
         self,

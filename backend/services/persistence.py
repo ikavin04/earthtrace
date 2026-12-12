@@ -189,6 +189,31 @@ BEGIN
 END;
 """
 
+_SCHEMA_V3_SQL = """
+CREATE TABLE IF NOT EXISTS operation_executions (
+    operation_key TEXT PRIMARY KEY,
+    investigation_id TEXT NOT NULL REFERENCES investigations(investigation_id),
+    operation_type TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('IN_PROGRESS', 'COMPLETED', 'FAILED', 'UNKNOWN')),
+    attempt_count INTEGER NOT NULL CHECK (attempt_count >= 1),
+    result_json TEXT,
+    error_code TEXT,
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_checkpoints (
+    investigation_id TEXT PRIMARY KEY REFERENCES investigations(investigation_id),
+    run_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    cancelled INTEGER NOT NULL DEFAULT 0 CHECK (cancelled IN (0, 1)),
+    cancellation_reason TEXT,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
 
 def _execute_migration_script(connection: sqlite3.Connection, script: str) -> None:
     statement = ""
@@ -209,10 +234,15 @@ def _harden_execution_status_v2(connection: sqlite3.Connection) -> None:
     _execute_migration_script(connection, _SCHEMA_V2_SQL)
 
 
+def _add_reliability_and_workflow_tables_v3(connection: sqlite3.Connection) -> None:
+    _execute_migration_script(connection, _SCHEMA_V3_SQL)
+
+
 _Migration = Callable[[sqlite3.Connection], None]
 _MIGRATIONS: tuple[tuple[int, _Migration], ...] = (
     (1, _create_schema_v1),
     (2, _harden_execution_status_v2),
+    (3, _add_reliability_and_workflow_tables_v3),
 )
 
 

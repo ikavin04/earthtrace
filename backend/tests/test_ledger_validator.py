@@ -95,6 +95,7 @@ class FoundationTestCase(unittest.TestCase):
         structured_result: dict | None = None,
         method_and_parameters: dict | None = None,
         investigation_id=None,
+        related_evidence_ids=(),
         relationships=(),
         evidence_id=None,
     ) -> EvidenceRecord:
@@ -112,6 +113,7 @@ class FoundationTestCase(unittest.TestCase):
             method_and_parameters=method_and_parameters or {},
             structured_result=structured_result or {},
             verification_status=status,
+            related_evidence_ids=related_evidence_ids,
             relationships=relationships,
         )
 
@@ -143,6 +145,387 @@ class EvidenceLedgerTests(FoundationTestCase):
             verification_status=EvidenceVerificationStatus.VERIFIED,
         )
         self.assertEqual(filtered, (calculation,))
+
+    def test_append_and_bundle_return_persisted_records(self) -> None:
+        single = self.evidence()
+        self.assertEqual(self.ledger.append(single), single)
+
+        bundled = (self.evidence(), self.evidence(EvidenceType.CALC))
+        self.assertEqual(self.ledger.append_bundle(bundled), bundled)
+        self.assertEqual(
+            tuple(self.ledger.get(record.evidence_id) for record in bundled),
+            bundled,
+        )
+
+    def test_bundle_supports_forward_and_backward_relationships(self) -> None:
+        first_id = uuid4()
+        second_id = uuid4()
+        first = self.evidence(
+            EvidenceType.OBS,
+            evidence_id=first_id,
+            relationships=(
+                EvidenceRelationship(
+                    related_evidence_id=second_id,
+                    relationship_type=EvidenceRelationshipType.SUPPORTS,
+                ),
+            ),
+        )
+        second = self.evidence(
+            EvidenceType.CALC,
+            evidence_id=second_id,
+            relationships=(
+                EvidenceRelationship(
+                    related_evidence_id=first_id,
+                    relationship_type=EvidenceRelationshipType.DERIVED_FROM,
+                ),
+            ),
+        )
+
+        self.assertEqual(self.ledger.append_bundle((first, second)), (first, second))
+        self.assertEqual(
+            self.ledger.relationships_for(first_id),
+            ((second_id, EvidenceRelationshipType.SUPPORTS),),
+        )
+        self.assertEqual(
+            self.ledger.relationships_for(second_id),
+            ((first_id, EvidenceRelationshipType.DERIVED_FROM),),
+        )
+
+    def test_bundle_preserves_distinct_relationship_types_between_same_records(self) -> None:
+        first_id = uuid4()
+        second_id = uuid4()
+        first = self.evidence(
+            EvidenceType.OBS,
+            evidence_id=first_id,
+            related_evidence_ids=(second_id,),
+            relationships=(
+                EvidenceRelationship(
+                    related_evidence_id=second_id,
+                    relationship_type=EvidenceRelationshipType.SUPPORTS,
+                ),
+            ),
+        )
+        second = self.evidence(
+            EvidenceType.CALC,
+            evidence_id=second_id,
+            relationships=(
+                EvidenceRelationship(
+                    related_evidence_id=first_id,
+                    relationship_type=EvidenceRelationshipType.DERIVED_FROM,
+                ),
+            ),
+        )
+
+        persisted = self.ledger.append_bundle((first, second))
+        self.assertEqual(persisted, (first, second))
+        self.assertEqual(
+            self.ledger.relationships_for(first_id),
+            (
+                (second_id, EvidenceRelationshipType.RELATED),
+                (second_id, EvidenceRelationshipType.SUPPORTS),
+            ),
+        )
+        self.assertEqual(
+            self.ledger.relationships_for(second_id),
+            ((first_id, EvidenceRelationshipType.DERIVED_FROM),),
+        )
+
+    def test_bundle_rejects_empty_cross_investigation_and_self_referencing_records(self) -> None:
+        with self.assertRaises(EvidenceLedgerError) as empty:
+            self.ledger.append_bundle(())
+        self.assertEqual(empty.exception.code, "EVIDENCE.EMPTY_BUNDLE")
+
+        other_investigation = uuid4()
+        self.state.register(
+            InvestigationMetadata(
+                investigation_id=other_investigation,
+                status=InvestigationStatus.CREATED,
+                scope=InvestigationScope(
+                    title="Other bundle investigation",
+                    description="Verify bundle records cannot span investigations.",
+                    area_of_interest={
+                        "geometry_type": "Point",
+                        "coordinates": [30.0, -1.0],
+                        "coordinate_reference_system": "EPSG:4326",
+                    },
+                ),
+                created_by="test",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        local = self.evidence()
+        foreign = self.evidence(investigation_id=other_investigation)
+        with self.assertRaises(EvidenceLedgerError) as mismatch:
+            self.ledger.append_bundle((local, foreign))
+        self.assertEqual(mismatch.exception.code, "EVIDENCE.INVESTIGATION_MISMATCH")
+        for record in (local, foreign):
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.get(record.evidence_id)
+
+        self_id = uuid4()
+        self_referencing = EvidenceRecord.model_construct(
+            evidence_id=self_id,
+            investigation_id=self.investigation_id,
+            evidence_type=EvidenceType.OBS,
+            provenance=local.provenance,
+            observation_or_exact_text="Bypassed model validation self-reference.",
+            method_and_parameters={},
+            structured_result={},
+            verification_status=EvidenceVerificationStatus.UNVERIFIED,
+            related_evidence_ids=(self_id,),
+            relationships=(),
+        )
+        companion = self.evidence()
+        initial_audit_count = len(self.audit.list_for_investigation(self.investigation_id))
+        with self.assertRaises(EvidenceLedgerError) as self_ref:
+            self.ledger.append_bundle((companion, self_referencing))
+        self.assertEqual(self_ref.exception.code, "EVIDENCE.SELF_REFERENCE")
+        for record in (companion, self_referencing):
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.get(record.evidence_id)
+        self.assertEqual(
+            len(self.audit.list_for_investigation(self.investigation_id)),
+            initial_audit_count,
+        )
+
+    def test_bundle_rejects_missing_and_cross_investigation_targets(self) -> None:
+        absent = uuid4()
+        missing_record = self.evidence(
+            EvidenceType.CALC,
+            relationships=(
+                EvidenceRelationship(
+                    related_evidence_id=absent,
+                    relationship_type=EvidenceRelationshipType.SUPPORTS,
+                ),
+            ),
+        )
+        extra_record = self.evidence()
+        with self.assertRaises(EvidenceLedgerError) as missing:
+            self.ledger.append_bundle((extra_record, missing_record))
+        self.assertEqual(missing.exception.code, "EVIDENCE.REFERENCE_NOT_FOUND")
+        for record in (extra_record, missing_record):
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.get(record.evidence_id)
+
+        foreign_investigation_id = uuid4()
+        self.state.register(
+            InvestigationMetadata(
+                investigation_id=foreign_investigation_id,
+                status=InvestigationStatus.CREATED,
+                scope=InvestigationScope(
+                    title="Foreign bundle target",
+                    description="A separate investigation used to verify relationship ownership.",
+                    area_of_interest={
+                        "geometry_type": "Point",
+                        "coordinates": [30.0, -1.0],
+                        "coordinate_reference_system": "EPSG:4326",
+                    },
+                ),
+                created_by="test",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        foreign = self.ledger.append(
+            self.evidence(investigation_id=foreign_investigation_id)
+        )
+        local = self.evidence(
+            EvidenceType.CALC,
+            relationships=(
+                EvidenceRelationship(
+                    related_evidence_id=foreign.evidence_id,
+                    relationship_type=EvidenceRelationshipType.SUPPORTS,
+                ),
+            ),
+        )
+        companion = self.evidence()
+        with self.assertRaises(EvidenceLedgerError) as mismatch:
+            self.ledger.append_bundle((companion, local))
+        self.assertEqual(mismatch.exception.code, "EVIDENCE.INVESTIGATION_MISMATCH")
+        for record in (companion, local):
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.get(record.evidence_id)
+
+    def test_bundle_rejects_duplicate_evidence_ids_before_persistence(self) -> None:
+        evidence_id = uuid4()
+        records = (
+            self.evidence(evidence_id=evidence_id),
+            self.evidence(EvidenceType.CALC, evidence_id=evidence_id),
+        )
+        with self.assertRaises(EvidenceLedgerError) as raised:
+            self.ledger.append_bundle(records)
+        self.assertEqual(raised.exception.code, "EVIDENCE.PERSISTENCE_CONFLICT")
+        with self.assertRaises(EvidenceLedgerError):
+            self.ledger.get(evidence_id)
+
+    def test_bundle_record_insert_failure_rolls_back_all_records_and_audit(self) -> None:
+        records = (self.evidence(), self.evidence(EvidenceType.CALC))
+        initial_audit_count = len(
+            self.audit.list_for_investigation(self.investigation_id)
+        )
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                CREATE TRIGGER reject_test_calculation
+                BEFORE INSERT ON evidence_records
+                WHEN NEW.evidence_type = 'CALC'
+                BEGIN
+                    SELECT RAISE(ABORT, 'test evidence insertion failure');
+                END
+                """
+            )
+        try:
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.append_bundle(records)
+        finally:
+            with self.database.transaction() as connection:
+                connection.execute("DROP TRIGGER reject_test_calculation")
+
+        for record in records:
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.get(record.evidence_id)
+        self.assertEqual(
+            len(self.audit.list_for_investigation(self.investigation_id)),
+            initial_audit_count,
+        )
+
+    def test_bundle_relationship_insert_failure_rolls_back_all_records_and_audit(self) -> None:
+        first_id = uuid4()
+        second_id = uuid4()
+        records = (
+            self.evidence(
+                EvidenceType.OBS,
+                evidence_id=first_id,
+                relationships=(
+                    EvidenceRelationship(
+                        related_evidence_id=second_id,
+                        relationship_type=EvidenceRelationshipType.SUPPORTS,
+                    ),
+                ),
+            ),
+            self.evidence(EvidenceType.CALC, evidence_id=second_id),
+        )
+        initial_audit_count = len(
+            self.audit.list_for_investigation(self.investigation_id)
+        )
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                CREATE TRIGGER reject_test_relationship
+                BEFORE INSERT ON evidence_relationships
+                BEGIN
+                    SELECT RAISE(ABORT, 'test relationship insertion failure');
+                END
+                """
+            )
+        try:
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.append_bundle(records)
+        finally:
+            with self.database.transaction() as connection:
+                connection.execute("DROP TRIGGER reject_test_relationship")
+
+        for record in records:
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.get(record.evidence_id)
+        self.assertEqual(self.ledger.relationships_for(first_id), ())
+        self.assertEqual(self.ledger.relationships_for(second_id), ())
+        self.assertEqual(
+            len(self.audit.list_for_investigation(self.investigation_id)),
+            initial_audit_count,
+        )
+
+    def test_bundle_audit_insert_failure_rolls_back_all_records_and_relationships(self) -> None:
+        first_id = uuid4()
+        second_id = uuid4()
+        records = (
+            self.evidence(EvidenceType.OBS, evidence_id=first_id),
+            self.evidence(
+                EvidenceType.CALC,
+                evidence_id=second_id,
+                relationships=(
+                    EvidenceRelationship(
+                        related_evidence_id=first_id,
+                        relationship_type=EvidenceRelationshipType.DERIVED_FROM,
+                    ),
+                ),
+            ),
+        )
+        initial_audit_count = len(
+            self.audit.list_for_investigation(self.investigation_id)
+        )
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                CREATE TRIGGER reject_test_evidence_audit
+                BEFORE INSERT ON audit_events
+                WHEN NEW.event_type = 'EVIDENCE_CREATED'
+                BEGIN
+                    SELECT RAISE(ABORT, 'test audit insertion failure');
+                END
+                """
+            )
+        try:
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.append_bundle(records)
+        finally:
+            with self.database.transaction() as connection:
+                connection.execute("DROP TRIGGER reject_test_evidence_audit")
+
+        for record in records:
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.get(record.evidence_id)
+        self.assertEqual(self.ledger.relationships_for(first_id), ())
+        self.assertEqual(self.ledger.relationships_for(second_id), ())
+        self.assertEqual(
+            len(self.audit.list_for_investigation(self.investigation_id)),
+            initial_audit_count,
+        )
+
+    def test_bundle_additional_audit_insert_failure_rolls_back_all_records_and_relationships(
+        self,
+    ) -> None:
+        first_id = uuid4()
+        second_id = uuid4()
+        records = (
+            self.evidence(EvidenceType.OBS, evidence_id=first_id),
+            self.evidence(
+                EvidenceType.CALC,
+                evidence_id=second_id,
+                relationships=(
+                    EvidenceRelationship(
+                        related_evidence_id=first_id,
+                        relationship_type=EvidenceRelationshipType.DERIVED_FROM,
+                    ),
+                ),
+            ),
+        )
+        initial_audit_count = len(
+            self.audit.list_for_investigation(self.investigation_id)
+        )
+        bad_additional_event = AuditEvent(
+            investigation_id=self.investigation_id,
+            actor="test",
+            actor_type=AuditActorType.SYSTEM,
+            event_type=AuditEventType.EVIDENCE_VALIDATED,
+            evidence_ids=(uuid4(),),
+        )
+        with self.assertRaises(EvidenceLedgerError) as raised:
+            self.ledger.append_bundle(
+                records,
+                additional_audit_events=(bad_additional_event,),
+            )
+        self.assertEqual(raised.exception.code, "EVIDENCE.PERSISTENCE_CONFLICT")
+        for record in records:
+            with self.assertRaises(EvidenceLedgerError):
+                self.ledger.get(record.evidence_id)
+        self.assertEqual(self.ledger.relationships_for(first_id), ())
+        self.assertEqual(self.ledger.relationships_for(second_id), ())
+        self.assertEqual(
+            len(self.audit.list_for_investigation(self.investigation_id)),
+            initial_audit_count,
+        )
 
     def test_append_rejects_missing_cross_investigation_and_duplicate_references(self) -> None:
         absent = uuid4()
@@ -388,6 +771,20 @@ class HumanReviewServiceTests(FoundationTestCase):
             direct_append.exception.code,
             "HUMAN_REVIEW.TRUSTED_SERVICE_REQUIRED",
         )
+        with self.assertRaises(EvidenceLedgerError) as direct_bundle:
+            self.ledger.append_bundle((proposed_record,))
+        self.assertEqual(
+            direct_bundle.exception.code,
+            "HUMAN_REVIEW.TRUSTED_SERVICE_REQUIRED",
+        )
+        with self.assertRaises(EvidenceLedgerError) as mixed_bundle:
+            self.ledger.append_bundle(
+                (self.evidence(EvidenceType.OBS), proposed_record)
+            )
+        self.assertEqual(
+            mixed_bundle.exception.code,
+            "HUMAN_REVIEW.TRUSTED_SERVICE_REQUIRED",
+        )
 
         decision = HumanReviewDecision(
             investigation_id=self.investigation_id,
@@ -429,6 +826,48 @@ class HumanReviewServiceTests(FoundationTestCase):
             if item.event_type == AuditEventType.SECURITY_DECISION
         ]
         self.assertEqual(len(security_events), 2)
+
+    def test_authenticated_review_service_persists_human_evidence(self) -> None:
+        decision = HumanReviewDecision(
+            investigation_id=self.investigation_id,
+            reviewer_identity="authenticated-reviewer",
+            decision=HumanReviewOutcome.APPROVED,
+            timestamp=NOW,
+            comments="Authenticated approval.",
+        )
+        service = HumanReviewService(
+            ledger=self.ledger,
+            database=self.database,
+            reviewer_authenticator=lambda identity: identity == "authenticated-reviewer",
+        )
+
+        saved = service.record_decision(decision)
+
+        self.assertEqual(saved.evidence_type, EvidenceType.HUMAN)
+        self.assertEqual(self.ledger.get(saved.evidence_id), saved)
+        self.assertEqual(
+            self.ledger.list_for_investigation(
+                self.investigation_id,
+                evidence_type=EvidenceType.HUMAN,
+            ),
+            (saved,),
+        )
+        with self.assertRaises(EvidenceLedgerError) as non_human:
+            self.ledger._append_authenticated_human_review(
+                self.evidence(EvidenceType.OBS),
+                (),
+            )
+        self.assertEqual(
+            non_human.exception.code,
+            "HUMAN_REVIEW.INVALID_EVIDENCE_TYPE",
+        )
+        self.assertIn(
+            AuditEventType.HUMAN_APPROVAL,
+            {
+                event.event_type
+                for event in self.audit.list_for_investigation(self.investigation_id)
+            },
+        )
 
 
 class EvidencePolicyValidatorTests(FoundationTestCase):

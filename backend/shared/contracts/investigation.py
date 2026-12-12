@@ -48,6 +48,87 @@ def _segments_intersect(
     )
 
 
+def _ring_points(coordinates: tuple[StrictFloat | StrictInt, ...], label: str) -> tuple[tuple[float, float], ...]:
+    if len(coordinates) < 8 or len(coordinates) % 2:
+        raise ValueError(f"{label} must contain at least four closed coordinate pairs")
+    pairs = tuple(
+        (float(coordinates[index]), float(coordinates[index + 1]))
+        for index in range(0, len(coordinates), 2)
+    )
+    if pairs[0] != pairs[-1]:
+        raise ValueError(f"{label} must be closed")
+    vertices = pairs[:-1]
+    if len(set(vertices)) < 3:
+        raise ValueError(f"{label} must contain at least three distinct points")
+    if len(set(vertices)) != len(vertices):
+        raise ValueError(f"{label} must not contain duplicate vertices")
+    edge_count = len(vertices)
+    for first_index in range(edge_count):
+        first_start = vertices[first_index]
+        first_end = vertices[(first_index + 1) % edge_count]
+        next_end = vertices[(first_index + 2) % edge_count]
+        if _orientation(first_start, first_end, next_end) == 0:
+            dot = (first_end[0] - first_start[0]) * (next_end[0] - first_end[0]) + (
+                first_end[1] - first_start[1]
+            ) * (next_end[1] - first_end[1])
+            if dot < 0:
+                raise ValueError(f"{label} must not self-intersect")
+        for second_index in range(first_index + 1, edge_count):
+            if second_index in {first_index, (first_index + 1) % edge_count} or (
+                second_index + 1
+            ) % edge_count == first_index:
+                continue
+            if _segments_intersect(
+                first_start,
+                first_end,
+                vertices[second_index],
+                vertices[(second_index + 1) % edge_count],
+            ):
+                raise ValueError(f"{label} must not self-intersect")
+    signed_area = sum(
+        vertices[index][0] * vertices[(index + 1) % edge_count][1]
+        - vertices[(index + 1) % edge_count][0] * vertices[index][1]
+        for index in range(edge_count)
+    )
+    if signed_area == 0:
+        raise ValueError(f"{label} must enclose a non-zero area")
+    return vertices
+
+
+def _rings_intersect(
+    first: tuple[tuple[float, float], ...],
+    second: tuple[tuple[float, float], ...],
+) -> bool:
+    return any(
+        _segments_intersect(
+            first[index],
+            first[(index + 1) % len(first)],
+            second[other_index],
+            second[(other_index + 1) % len(second)],
+        )
+        for index in range(len(first))
+        for other_index in range(len(second))
+    )
+
+
+def _point_in_ring(
+    point: tuple[float, float],
+    ring: tuple[tuple[float, float], ...],
+) -> bool:
+    x, y = point
+    inside = False
+    previous = ring[-1]
+    for current in ring:
+        if (current[1] > y) != (previous[1] > y):
+            crossing_x = (previous[0] - current[0]) * (y - current[1]) / (
+                previous[1] - current[1]
+            ) + current[0]
+            if x < crossing_x:
+                inside = not inside
+        previous = current
+    return inside
+
+
 class InvestigationStatus(str, Enum):
     CREATED = "CREATED"
     PLANNED = "PLANNED"
@@ -69,6 +150,7 @@ class AreaOfInterest(BaseModel):
 
     geometry_type: str = Field(pattern=r"^(Point|Polygon|BoundingBox)$")
     coordinates: list[StrictFloat | StrictInt] = Field(min_length=2)
+    interior_rings: tuple[tuple[StrictFloat | StrictInt, ...], ...] = ()
     coordinate_reference_system: str = Field(
         min_length=1,
         max_length=128,
@@ -78,53 +160,47 @@ class AreaOfInterest(BaseModel):
     @model_validator(mode="after")
     def validate_geometry_shape(self) -> "AreaOfInterest":
         pairs = list(zip(self.coordinates[::2], self.coordinates[1::2]))
-        if any(not math.isfinite(float(value)) for value in self.coordinates):
+        all_coordinates = self.coordinates + [
+            value for ring in self.interior_rings for value in ring
+        ]
+        if any(not math.isfinite(float(value)) for value in all_coordinates):
             raise ValueError("coordinates must be finite")
         if self.geometry_type == "Point":
+            if self.interior_rings:
+                raise ValueError("Point geometry cannot contain interior rings")
             if len(self.coordinates) != 2:
                 raise ValueError("Point geometry must contain exactly two coordinates")
         elif self.geometry_type == "BoundingBox":
+            if self.interior_rings:
+                raise ValueError("BoundingBox geometry cannot contain interior rings")
             if len(self.coordinates) != 4:
                 raise ValueError("BoundingBox geometry must contain exactly four coordinates")
             min_x, min_y, max_x, max_y = self.coordinates
             if min_x >= max_x or min_y >= max_y:
                 raise ValueError("BoundingBox minimum coordinates must precede maximum coordinates")
         else:
-            if len(self.coordinates) < 8 or len(self.coordinates) % 2:
-                raise ValueError("Polygon must contain at least four closed coordinate pairs")
-            if pairs[0] != pairs[-1]:
-                raise ValueError("Polygon ring must be closed")
-            if len(set(pairs[:-1])) < 3:
-                raise ValueError("Polygon ring must contain at least three distinct points")
-            vertices = [(float(x), float(y)) for x, y in pairs[:-1]]
-            edge_count = len(vertices)
-            for first_index in range(edge_count):
-                first_start = vertices[first_index]
-                first_end = vertices[(first_index + 1) % edge_count]
-                for second_index in range(first_index + 1, edge_count):
-                    if second_index in {
-                        first_index,
-                        (first_index + 1) % edge_count,
-                    } or (second_index + 1) % edge_count == first_index:
-                        continue
-                    second_start = vertices[second_index]
-                    second_end = vertices[(second_index + 1) % edge_count]
-                    if _segments_intersect(
-                        first_start,
-                        first_end,
-                        second_start,
-                        second_end,
+            exterior = _ring_points(tuple(self.coordinates), "Polygon exterior ring")
+            holes = tuple(
+                _ring_points(ring, f"Polygon interior ring {index}")
+                for index, ring in enumerate(self.interior_rings)
+            )
+            for index, hole in enumerate(holes):
+                if _rings_intersect(exterior, hole) or not _point_in_ring(hole[0], exterior):
+                    raise ValueError("Polygon interior rings must be strictly inside the exterior")
+                for other in holes[:index]:
+                    if (
+                        _rings_intersect(other, hole)
+                        or _point_in_ring(hole[0], other)
+                        or _point_in_ring(other[0], hole)
                     ):
-                        raise ValueError("Polygon ring must not self-intersect")
-            if sum(
-                vertices[index][0] * vertices[(index + 1) % edge_count][1]
-                - vertices[(index + 1) % edge_count][0] * vertices[index][1]
-                for index in range(edge_count)
-            ) == 0:
-                raise ValueError("Polygon ring must enclose a non-zero area")
+                        raise ValueError("Polygon interior rings must not overlap or contain each other")
 
         if self.coordinate_reference_system in {"EPSG:4326", "WGS84"}:
-            if any(abs(float(x)) > 180 or abs(float(y)) > 90 for x, y in pairs):
+            geographic_pairs = [
+                (float(all_coordinates[index]), float(all_coordinates[index + 1]))
+                for index in range(0, len(all_coordinates), 2)
+            ]
+            if any(abs(x) > 180 or abs(y) > 90 for x, y in geographic_pairs):
                 raise ValueError("geographic coordinates must use longitude and latitude ranges")
         return self
 

@@ -31,41 +31,113 @@ class EvidenceLedger:
     def __init__(self, database: SQLiteDatabase) -> None:
         self._database = database
 
+    def investigation_exists(self, investigation_id: UUID) -> bool:
+        try:
+            with self._database.transaction(write=False) as connection:
+                row = connection.execute(
+                    "SELECT 1 FROM investigations WHERE investigation_id = ?",
+                    (str(investigation_id),),
+                ).fetchone()
+        except (sqlite3.Error, PersistenceError) as exc:
+            raise EvidenceLedgerError(
+                "EVIDENCE.PERSISTENCE_FAILED",
+                "Investigation existence could not be verified.",
+            ) from exc
+        return row is not None
+
     def append(
         self,
         record: EvidenceRecord,
         *,
         additional_audit_events: tuple[AuditEvent, ...] = (),
     ) -> EvidenceRecord:
-        if record.evidence_type == EvidenceType.HUMAN:
+        return self._append_bundle(
+            (record,),
+            additional_audit_events,
+            allow_human=False,
+        )[0]
+
+    def append_bundle(
+        self,
+        records: tuple[EvidenceRecord, ...],
+        *,
+        additional_audit_events: tuple[AuditEvent, ...] = (),
+    ) -> tuple[EvidenceRecord, ...]:
+        """Append related records and their audit events in one transaction."""
+        return self._append_bundle(
+            records,
+            additional_audit_events,
+            allow_human=False,
+        )
+
+    def _append_bundle(
+        self,
+        records: tuple[EvidenceRecord, ...],
+        additional_audit_events: tuple[AuditEvent, ...],
+        *,
+        allow_human: bool,
+    ) -> tuple[EvidenceRecord, ...]:
+        if not records:
+            raise EvidenceLedgerError(
+                "EVIDENCE.EMPTY_BUNDLE",
+                "At least one evidence record is required.",
+            )
+        if len({record.evidence_id for record in records}) != len(records):
+            raise EvidenceLedgerError(
+                "EVIDENCE.PERSISTENCE_CONFLICT",
+                "Evidence bundle contains duplicate record identifiers.",
+            )
+        if len({record.investigation_id for record in records}) != 1:
+            raise EvidenceLedgerError(
+                "EVIDENCE.INVESTIGATION_MISMATCH",
+                "All records in an evidence bundle must belong to one investigation.",
+            )
+        if allow_human:
+            if any(record.evidence_type != EvidenceType.HUMAN for record in records):
+                raise EvidenceLedgerError(
+                    "HUMAN_REVIEW.INVALID_EVIDENCE_TYPE",
+                    "The authenticated review service may append only HUMAN evidence.",
+                )
+        elif any(record.evidence_type == EvidenceType.HUMAN for record in records):
             raise EvidenceLedgerError(
                 "HUMAN_REVIEW.TRUSTED_SERVICE_REQUIRED",
                 "Human-review evidence must be created through the authenticated review service.",
             )
-        return self._append_record(record, additional_audit_events)
+
+        investigation_id = records[0].investigation_id
+        if any(event.investigation_id != investigation_id for event in additional_audit_events):
+            raise EvidenceLedgerError(
+                "EVIDENCE.AUDIT_INVESTIGATION_MISMATCH",
+                "Additional audit events must belong to the evidence investigation.",
+            )
+        return self._persist_bundle(
+            records,
+            additional_audit_events,
+            investigation_id,
+        )
 
     def _append_authenticated_human_review(
         self,
         record: EvidenceRecord,
         additional_audit_events: tuple[AuditEvent, ...],
     ) -> EvidenceRecord:
-        if record.evidence_type != EvidenceType.HUMAN:
-            raise EvidenceLedgerError(
-                "HUMAN_REVIEW.INVALID_EVIDENCE_TYPE",
-                "The authenticated review service may append only HUMAN evidence.",
-            )
-        return self._append_record(record, additional_audit_events)
+        return self._append_bundle(
+            (record,),
+            additional_audit_events,
+            allow_human=True,
+        )[0]
 
-    def _append_record(
+    def _persist_bundle(
         self,
-        record: EvidenceRecord,
+        records: tuple[EvidenceRecord, ...],
         additional_audit_events: tuple[AuditEvent, ...],
-    ) -> EvidenceRecord:
+        investigation_id: UUID,
+    ) -> tuple[EvidenceRecord, ...]:
         try:
             with self._database.transaction() as connection:
                 investigation = connection.execute(
                     "SELECT 1 FROM investigations WHERE investigation_id = ?",
-                    (str(record.investigation_id),),
+                    (str(investigation_id),),
                 ).fetchone()
                 if investigation is None:
                     raise EvidenceLedgerError(
@@ -73,46 +145,75 @@ class EvidenceLedger:
                         "Evidence cannot be appended to an unknown investigation.",
                     )
 
-                relation_targets: dict[tuple[UUID, EvidenceRelationshipType], None] = {}
-                for evidence_id in record.related_evidence_ids:
-                    relation_targets[(evidence_id, EvidenceRelationshipType.RELATED)] = None
-                for relationship in record.relationships:
-                    relation_targets[
-                        (relationship.related_evidence_id, relationship.relationship_type)
-                    ] = None
+                bundle_records = {record.evidence_id: record for record in records}
+                bundle_relationships: list[
+                    tuple[UUID, UUID, EvidenceRelationshipType]
+                ] = []
 
-                for related_id, _ in relation_targets:
-                    related = connection.execute(
-                        "SELECT investigation_id FROM evidence_records WHERE evidence_id = ?",
-                        (str(related_id),),
-                    ).fetchone()
-                    if related is None:
-                        raise EvidenceLedgerError(
-                            "EVIDENCE.REFERENCE_NOT_FOUND",
-                            "Every related evidence reference must already exist.",
-                        )
-                    if related["investigation_id"] != str(record.investigation_id):
-                        raise EvidenceLedgerError(
-                            "EVIDENCE.INVESTIGATION_MISMATCH",
-                            "Related evidence must belong to the same investigation.",
+                validated_existing_targets: set[UUID] = set()
+                for record in records:
+                    relation_targets: dict[
+                        tuple[UUID, EvidenceRelationshipType], None
+                    ] = {}
+                    for evidence_id in record.related_evidence_ids:
+                        relation_targets[
+                            (evidence_id, EvidenceRelationshipType.RELATED)
+                        ] = None
+                    for relationship in record.relationships:
+                        relation_targets[
+                            (
+                                relationship.related_evidence_id,
+                                relationship.relationship_type,
+                            )
+                        ] = None
+
+                    for related_id, relationship_type in relation_targets:
+                        if related_id == record.evidence_id:
+                            raise EvidenceLedgerError(
+                                "EVIDENCE.SELF_REFERENCE",
+                                "Evidence records cannot reference themselves.",
+                            )
+                        if (
+                            related_id not in bundle_records
+                            and related_id not in validated_existing_targets
+                        ):
+                            related = connection.execute(
+                                "SELECT investigation_id FROM evidence_records WHERE evidence_id = ?",
+                                (str(related_id),),
+                            ).fetchone()
+                            if related is None:
+                                raise EvidenceLedgerError(
+                                    "EVIDENCE.REFERENCE_NOT_FOUND",
+                                    "Every related evidence reference must already exist.",
+                                )
+                            if related["investigation_id"] != str(investigation_id):
+                                raise EvidenceLedgerError(
+                                    "EVIDENCE.INVESTIGATION_MISMATCH",
+                                    "Related evidence must belong to the same investigation.",
+                                )
+                            validated_existing_targets.add(related_id)
+                        bundle_relationships.append(
+                            (record.evidence_id, related_id, relationship_type)
                         )
 
-                connection.execute(
-                    """
-                    INSERT INTO evidence_records (
-                        evidence_id, investigation_id, evidence_type,
-                        verification_status, record_json
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(record.evidence_id),
-                        str(record.investigation_id),
-                        record.evidence_type.value,
-                        record.verification_status.value,
-                        record.model_dump_json(),
-                    ),
-                )
-                for related_id, relationship_type in relation_targets:
+                for record in records:
+                    connection.execute(
+                        """
+                        INSERT INTO evidence_records (
+                            evidence_id, investigation_id, evidence_type,
+                            verification_status, record_json
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(record.evidence_id),
+                            str(record.investigation_id),
+                            record.evidence_type.value,
+                            record.verification_status.value,
+                            record.model_dump_json(),
+                        ),
+                    )
+
+                for record_id, related_id, relationship_type in bundle_relationships:
                     connection.execute(
                         """
                         INSERT INTO evidence_relationships (
@@ -120,29 +221,27 @@ class EvidenceLedger:
                         ) VALUES (?, ?, ?)
                         """,
                         (
-                            str(record.evidence_id),
+                            str(record_id),
                             str(related_id),
                             relationship_type.value,
                         ),
                     )
-                AuditEventService.append_in_transaction(
-                    connection,
-                    AuditEvent(
-                        event_id=uuid4(),
-                        investigation_id=record.investigation_id,
-                        actor="evidence_ledger",
-                        actor_type=AuditActorType.SERVICE,
-                        event_type=AuditEventType.EVIDENCE_CREATED,
-                        evidence_ids=(record.evidence_id,),
-                        details={"evidence_type": record.evidence_type.value},
-                    ),
-                )
+
+                for record in records:
+                    AuditEventService.append_in_transaction(
+                        connection,
+                        AuditEvent(
+                            event_id=uuid4(),
+                            investigation_id=record.investigation_id,
+                            actor="evidence_ledger",
+                            actor_type=AuditActorType.SERVICE,
+                            event_type=AuditEventType.EVIDENCE_CREATED,
+                            evidence_ids=(record.evidence_id,),
+                            details={"evidence_type": record.evidence_type.value},
+                        ),
+                    )
+
                 for event in additional_audit_events:
-                    if event.investigation_id != record.investigation_id:
-                        raise EvidenceLedgerError(
-                            "EVIDENCE.AUDIT_INVESTIGATION_MISMATCH",
-                            "Additional audit events must belong to the evidence investigation.",
-                        )
                     AuditEventService.append_in_transaction(connection, event)
         except EvidenceLedgerError:
             raise
@@ -153,7 +252,7 @@ class EvidenceLedger:
             ) from exc
         except PersistenceError:
             raise
-        return record
+        return records
 
     def get(self, evidence_id: UUID) -> EvidenceRecord:
         try:

@@ -1,4 +1,6 @@
+fastapi==0.162.5
 httpx==0.29.0
+langgraph==1.2.25
 numpy==2.2.6
 pydantic==2.14.4
 python-dotenv==1.2.4
