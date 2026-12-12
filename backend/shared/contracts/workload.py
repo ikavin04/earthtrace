@@ -1,6 +1,7 @@
 """Workload identity and provenance contracts."""
 
 from enum import Enum
+import math
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
@@ -39,6 +40,12 @@ class RasterMetadata(BaseModel):
     resolution_x: StrictFloat = Field(gt=0)
     resolution_y: StrictFloat = Field(gt=0)
     resolution_units: str = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def require_finite_resolution(self) -> "RasterMetadata":
+        if not math.isfinite(self.resolution_x) or not math.isfinite(self.resolution_y):
+            raise ValueError("raster resolutions must be finite")
+        return self
 
 
 class WorkloadInputMetadata(BaseModel):

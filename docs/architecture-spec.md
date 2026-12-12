@@ -1,9 +1,9 @@
 # EarthTrace Architecture Specification
 
-**Status:** Proposed architecture for review; not an implementation report.
+**Status:** Authoritative architecture baseline; implementation status is updated in Sections 5 and 7.
 
 **Authority:** Original EarthTrace Master Development Specification Section 3, the user-supplied authoritative role and service catalog, the Phase 0 audit, the Phase 1A repository baseline, and the complete seven-section correction document reproduced below. If a design choice conflicts with a source requirement, the source requirement takes precedence.
-**Scope:** Architecture, responsibility mapping, implementation order, and verification plan only. No Phase 1B implementation is authorized by this document.
+**Scope:** Architecture, responsibility mapping, implementation order, and verification plan. Requirements remain authoritative whether or not implemented; code and test evidence determine implementation status.
 
 ### Status vocabulary
 
@@ -234,7 +234,7 @@ All paths below are proposals. They are not existing files and their presence he
 | Execution and lifecycle records | Existing `backend/satellite/sandcovery_runner.py`, `backend/satellite/sandcovery_workload.py`, proposed workload persistence service | Preserve create/validate/transfer/integrity/execute/capture/retrieve/validate/compare/cleanup/record ordering. Preserve stdout, stderr, exit code, sandbox/provider/duration, and cleanup outcome. | Timeout, expiration, cleanup-failure, output-schema/integrity, local-vs-remote consistency, and lifecycle-order tests. |
 | Investigation states | `backend/services/investigation_state.py`, `backend/shared/models/investigation.py` | Define the eleven required states and an explicit transition table. Only backend transition service mutates state. Gate `COMPLETED` on validation and human review. | Exhaustive permitted-transition tests plus invalid-transition and direct-to-completed rejection tests. |
 | Human approval | `backend/services/approval.py`, `backend/shared/models/approval.py` | Bind approval to investigation ID, action ID, canonical parameter hash, decision, timestamp and expiry. Reject stale, changed, expired or rejected approvals before execution. | Stale approval, changed-parameter invalidation, expiry, rejected-action non-execution, and valid approval tests. |
-| Evidence ledger and audit trail | `backend/evidence/` and `backend/services/` | Implement the Shared Evidence Ledger and Human Review and Audit Trail services defined below; store original evidence/source references and append audit/execution/approval records with integrity and provenance links. | Persistence round-trip, input/output integrity, contradictory evidence, append-only audit trace, and report-evidence-link tests. Persistence technology is not selected in the baseline. |
+| Evidence ledger and audit trail | `backend/evidence/ledger.py`, `backend/services/audit.py`, `backend/services/human_review.py` | Persist immutable original evidence and typed relationships; append state, validation, approval, human-review and execution audit events. Human evidence is created only through an injected authenticated-review service. | SQLite restart/transaction, relationship, append-only, secret-key redaction, human-authentication, and report-evidence-link tests. SQLite is selected for the initial local foundation; provider-specific and deployment requirements remain open. |
 | Satellite provenance and reproducibility | `backend/satellite/` and `backend/shared/models/provenance.py` | For real-data runs, record source identifier, acquisition dates, input/output hashes, CRS, dimensions, resolution, library versions, parameters and execution environment. Label synthetic and real results distinctly. | Provenance completeness and hash-verification tests; synthetic/real labeling tests; reproducibility comparison test. |
 | API boundary | `backend/api/` and `backend/shared/models/` | Expose typed investigation, approval, workload and evidence contracts; enforce approvals and allowed transitions server-side. | API tests verify unauthorized/rejected/stale actions cannot execute and state changes are validated. |
 | Complete integration claims | `backend/tests/` and execution records | Report integration as complete only after a real workload with required inputs has run, outputs were retrieved and validated, and cleanup was attempted successfully. | Acceptance gate consumes recorded execution evidence and fails if any required lifecycle evidence is missing. Synthetic-only success cannot satisfy it. |
@@ -385,16 +385,16 @@ These are cross-cutting capabilities, not additional specialist roles or a requi
 
 ### Four deterministic infrastructure services
 
-These are required deterministic services, not LLM responsibilities. Their schemas/interfaces below are **proposed** because the original catalog does not define complete field-by-field Pydantic contracts. Persistence technology remains unselected.
+These are required deterministic services, not LLM responsibilities. Their schemas/interfaces below are **proposed** because the original catalog does not define complete field-by-field Pydantic contracts. The Shared Evidence Ledger, Evidence and Policy Validator, and Human Review and Audit Trail have an initial SQLite-backed implementation; the Geospatial Processing Engine remains planned.
 
 #### Service 1 — Shared Evidence Ledger
 
 - **Original evidence types:** `OBS` satellite/sensor observation; `CALC` geospatial calculation; `DOC` document fact; `HYP` hypothesis; `MISSING` missing information; `CONFLICT` contradictory evidence; `HUMAN` human finding/decision; `TOOL` tool execution/provenance.
 - **Original required fields:** unique ID; type; source; source URL or file reference; retrieval timestamp; relevant observation/publication date; exact observation, quotation or calculation; method and parameters; verification status; related evidence IDs.
 - **Original rules:** no silent overwriting; preserve contradictions; no hypothesis-to-fact conversion; missing evidence cannot increase claim severity; every report claim links to evidence.
-- **Proposed module/interface:** `backend/evidence/ledger.py`, `EvidenceRecord` and append/read/query Pydantic models. Append is write-once from application perspective; corrections and status changes are new linked records.
-- **Persistence requirement:** durable, append-only-from-application storage with stable IDs and exact source/artifact references. Database choice is pending design review.
-- **Planned tests:** every evidence type/required field; unique ID; source/time/reference validation; append does not overwrite; conflict preservation; HYP not promoted to fact; MISSING cannot raise severity; evidence references resolve; report claims link to IDs; audit input retrieves originals.
+- **Module/interface:** `backend/evidence/ledger.py`, `EvidenceRecord`, typed relationship contracts, and append/read/query operations. Append is write-once from application perspective; corrections and status changes are new linked records.
+- **Persistence:** SQLite file-backed storage, append-only triggers for evidence and relationships, transactional audit writes, and stable source/artifact references.
+- **Verification:** offline tests cover every evidence type/required field, source/time/reference validation, restart persistence, append-only behavior, relationships, HYP/MISSING constraints, cross-investigation references, and report links. Satellite-domain evidence quality is unverified.
 
 #### Service 2 — Geospatial Processing Engine
 
@@ -407,17 +407,17 @@ These are required deterministic services, not LLM responsibilities. Their schem
 #### Service 3 — Evidence and Policy Validator
 
 - **Original checks:** schema correctness; evidence references; source provenance; timestamps; document references; geometry; CRS; numerical consistency; processing parameters; policy compliance; human approval state. Invalid claims must not silently pass into the final report.
-- **Proposed module/interface:** `backend/services/evidence_policy_validator.py`, typed `ValidationRequest`/`ValidationReport` with validation findings linked to claim/evidence/action IDs. All allow/deny decisions are deterministic; an LLM may not override a finding.
-- **Persistence/output requirement:** preserve validation outcomes as linked `TOOL` or `CONFLICT` records and include them in report gating/audit.
-- **Planned tests:** malformed schemas; missing/stale evidence refs; invalid provenance/timestamps; document reference gaps; invalid geometry/CRS; numerical mismatch; parameter mismatch; policy violation; changed/expired approval; invalid claims cannot enter final report.
+- **Module/interface:** `backend/services/evidence_policy_validator.py`, typed `ValidationRequest`/`ValidationReport` with findings linked to claim/evidence/action IDs. All allow/deny decisions are deterministic; an LLM may not override a finding.
+- **Persistence/output:** validation outcomes are linked `TOOL` evidence and audit events. Approval checks consult the backend approval registry without consuming authorization; protected dispatch still re-verifies immediately before execution.
+- **Verification:** offline tests cover missing/stale references, investigation binding, CRS/numerical/parameter mismatch, synthetic-versus-real gating, missing-record policy, and blocked causal/legal claims. Full document-specific, geospatial-engine, and report-generation validation remains planned.
 
 #### Service 4 — Human Review and Audit Trail
 
 - **Original recorded events:** investigation creation; agent decisions; evidence creation; tool selection/execution; failure and recovery; audit objections; corrections; human approval/rejection; final report generation.
 - **Original rule:** audit record must be append-only from the application's perspective.
-- **Proposed module/interface:** `backend/services/human_review_audit.py`, typed `AuditEvent` append/query contract and `HumanReviewDecision` contract. Approval authorization remains enforced by the separate backend approval service; this service records the decision and its exact action binding.
-- **Persistence requirement:** durable append-only event history with actor/time/investigation/action/evidence references; no in-place edits/deletes through application APIs.
-- **Planned tests:** each event kind is appendable and queryable; prior events cannot be overwritten/deleted; sequence/time and actor/action references valid; approval binds canonical action parameters and expiry; rejected/stale decisions recorded; recovery and auditor corrections linked; final report event references its evidence set.
+- **Module/interface:** `backend/services/audit.py` and `backend/services/human_review.py`, typed `AuditEvent` and `HumanReviewDecision` contracts. Approval authorization remains enforced by the separate backend approval service; reviewer authentication must be injected by a trusted API/identity adapter.
+- **Persistence:** SQLite append-only event history with actor/time/investigation/action/evidence references. Application service methods and database triggers reject event/evidence/transition/approval edits and deletes.
+- **Verification:** offline tests cover append/query, restart persistence, secret-key redaction, immutable history, authenticated human review, state changes, approval decisions, and dispatch recovery. External identity-provider authentication is not implemented.
 
 ### Integration test suites
 
@@ -434,7 +434,7 @@ Full Sandcovery integration remains unclaimed until a real workload with its req
 
 ## 5. Implementation dependencies and order
 
-This is the recommended dependency order for subsequent implementation. It does not authorize implementation now.
+This is the dependency order for architecture requirements. Orders 1 and 2 have an initial implementation as described below; later requirements remain pending.
 
 The shared architecture foundation is independent of Sandcovery file-transfer verification. Investigation and agent Pydantic schemas, Evidence Ledger schemas, state-machine rules, approval contracts, and audit-event contracts may be designed and implemented before or in parallel with Sandcovery API research. Official Sandcovery documentation is a prerequisite only for implementing its file-transfer adapter or claiming remote file-transfer support.
 
@@ -442,7 +442,7 @@ The shared architecture foundation is independent of Sandcovery file-transfer ve
 |---:|---|---|---|
 | 0 | Reconcile the supplied original nine-role/two-supervisor/four-service catalog. | The authoritative catalog supplied for this document. | Catalog names and responsibilities are transcribed without changes (completed in this document). |
 | 1 | Define shared Pydantic contracts for investigation state, every agent input/output, Evidence Ledger records, actions/approvals, audit events, workloads, provenance and execution records. | Order 0 and the Phase 1A dependency manifest. No Sandcovery API documentation is required. | Schema and validation tests pass; contracts preserve evidence references and no policy decisions are delegated to LLM output. |
-| 2 | Implement the shared deterministic foundation: state machine, backend approval verifier, Evidence Ledger, evidence/policy validator, and audit-event interfaces. | Order 1. Persistence technology must be selected and documented; it is not established by the baseline. No Sandcovery API documentation is required. | Invalid transitions and invalid/rejected/stale approvals are prevented by service-level tests; evidence and audit records preserve source data and history. |
+| 2 | Implement the shared deterministic foundation: state machine, backend approval verifier, Evidence Ledger, evidence/policy validator, and audit-event interfaces. | Order 1. SQLite is selected and documented for the initial local foundation. No Sandcovery API documentation is required. | Initial SQLite-backed services and offline tests exist; durable approval/replay and state-history behavior is verified on local files. |
 | 3 | In parallel with Orders 1–2, verify official Sandcovery API documentation for file transfer and supported runtime configuration. | Official Sandcovery API specification. Independent of shared schemas, state, approval, ledger and audit work. | Documented capabilities and exact contracts are verified, or transfer is recorded as unsupported. |
 | 4 | Formalize the workload lifecycle, idempotent workload identity, resource/input limits and reproducible runtime strategy. Implement the file-transfer adapter only against the verified contract from Order 3. | Orders 1–2 for shared contracts and services; Order 3 is a prerequisite only for transfer-specific implementation or a remote-transfer support claim. | Lifecycle/failure tests cover timeout, expiration, cleanup failure, integrity, dependency availability and duplicate submission; transfer tests use only documented operations. |
 | 5 | Add provenance to real satellite workload inputs and outputs while retaining explicit synthetic labeling. | Orders 1–4; a real source/data pair is required to validate acquisition provenance. | Input/output hashes and processing metadata reconcile; synthetic and real records are distinguishable. |
@@ -453,8 +453,19 @@ The shared architecture foundation is independent of Sandcovery file-transfer ve
 
 - **Already pinned for existing code:** `httpx==0.29.0`, `numpy==2.2.6`, `python-dotenv==1.2.4`, `rasterio==1.4.3` in [`backend/requirements.txt`](../backend/requirements.txt).
 - **Detected in the local Phase 1A virtual environment but not declared by the current requirements manifest:** LangGraph `1.2.25`, Pydantic `2.14.4`, and FastAPI `0.162.5`. These are environment observations, not approved dependency pins. Check compatibility, supported versions and transitive dependencies before adding them to the manifest.
-- **Not selected:** application persistence technology, satellite data provider, and Sandcovery transfer/runtime strategy. Select only after evaluating required behavior and authoritative documentation; do not infer availability from local package installation.
+- **Selected for the initial foundation:** SQLite via Python's standard library. No database package was added. The satellite data provider and Sandcovery transfer/runtime strategy remain unselected.
 - **Remote dependencies:** current synthetic remote workload does not establish NumPy or Rasterio availability. Verify or package dependencies for each workload and record versions.
+
+### Phase 1 persistence decision and limits
+
+- **Choice:** SQLite is the initial persistence backend because the foundation needs local transactions, foreign keys, durable restart behavior, and append-only event/evidence storage, while Python already provides `sqlite3`. The implementation adds no dependency.
+- **Default application path:** `EarthTraceFoundation` uses `backend/data/earthtrace.sqlite3`; callers can supply a path for tests or deployment. That generated database path is ignored by Git. Direct state/approval service constructors default to isolated in-memory storage unless a shared database is injected; production composition must use `EarthTraceFoundation` or inject the same file-backed `SQLiteDatabase`.
+- **Transactions and concurrency:** file-backed databases use SQLite transactions, foreign-key checks, WAL mode, and a busy timeout. Optimistic state versions and unique action-execution records prevent stale updates and duplicate dispatch attempts across service instances on the same host. Multi-host/network-filesystem deployment is not supported or verified.
+- **Append-only guarantees:** application operations append evidence, relationships, audit events, state transitions, and approval decisions. SQLite triggers reject update/delete operations on these records. The latest inserted reviewer decision controls whether an action remains approved, and dispatch checks it within the transaction that reserves the action. This is application-level integrity, not protection against a privileged operator replacing the database file.
+- **External dispatch:** authorization is persisted as `DISPATCHING` before the callback. A crash or failure can leave an unknown outcome; restart reconciliation marks it `UNKNOWN` and replay stays blocked. This is durable at-most-once attempt protection, not exactly-once execution. Automatic retry is prohibited until an operator reconciles the external side effect.
+- **Identity boundary:** approval and human-review services fail closed unless a trusted reviewer authenticator is injected. No identity provider, API authentication, or reviewer-session binding is implemented. Test authenticators are fixtures, not production authentication.
+- **Secret handling:** approval parameters reject common secret-bearing field names; audit details redact values under sensitive keys; error contracts reject such keys. This cannot identify an arbitrary secret placed under a benign field name, so callers must not pass credentials or secret values into evidence, action parameters, or audit details.
+- **Schema evolution and operations:** schema version 1 is the original foundation schema. Version 2 applies the required action-execution transition and reservation-retention triggers. Each numbered migration runs in its own SQLite transaction; a failed migration rolls back and can be retried, and databases newer than the application are rejected. No speculative future migrations are registered. Backups, retention, encryption-at-rest, and production operational recovery are not implemented.
 
 ## 6. Requirement-to-test matrix
 
@@ -484,14 +495,14 @@ These are planned tests, not tests already run. A requirement is not complete un
 
 The following are explicit gaps, not assumed capabilities:
 
-1. **Role/service implementation status:** The authoritative catalog is now transcribed and mapped in this document. None of the nine agents, two supervisory capabilities, or four deterministic infrastructure services is implemented by this documentation change.
+1. **Role/service implementation status:** The authoritative catalog is transcribed and mapped in this document. None of the nine agents or two supervisory agent capabilities is implemented. The Evidence Ledger, Evidence and Policy Validator, and Human Review and Audit Trail have the initial deterministic implementation described below; the Geospatial Processing Engine remains unimplemented.
 2. **Sandcovery file transfer:** current runner has no upload/download code. The official API contract has not been inspected for this architecture document, so support, endpoint paths, request/response formats, limits, and integrity guarantees remain unverified. Inspect official documentation before any implementation.
 3. **Remote runtime:** installed packages, supported environment configuration, packaging options, resource limits, and dependency versions in Sandcovery are unverified. Do not assume local packages are present remotely.
 4. **Real satellite source/data:** no source identifier, acquisition dates, real inputs or real outputs are present. Satellite-domain accuracy, provenance completeness, and local/remote agreement on real data remain unverified.
-5. **Application persistence and API contract:** database/persistence technology, authentication model, deployment target, and API routes are not selected or implemented. Backend enforcement is a required design invariant independent of those choices.
-6. **Architecture behavior:** no LangGraph graph, specialist nodes, shared state machine, approval service, evidence ledger, supervisors, deterministic infrastructure services, or auditor exists yet. The architecture document is not evidence of implementation.
-7. **Tests in Section 6 and the role/service plans:** none of the newly planned acceptance, individual, or integration tests has been added or run. Existing Phase 1A test results cover only the current utility baseline.
+5. **Application persistence and API contract:** SQLite is selected for the initial local foundation, with versioned local schema migrations implemented. Authentication model, deployment target, public API routes, backups, retention, and encryption are not implemented.
+6. **Architecture behavior:** the shared Pydantic contracts, SQLite-backed state/approval/ledger/validator/audit/human-review services, and focused offline tests are implemented. The nine agents, two supervisory agent capabilities, LangGraph graph, Geospatial Processing Engine, satellite-source integrations, public API, and frontend remain unimplemented.
+7. **Architecture acceptance:** the full test matrix in Section 6 remains authoritative and is not satisfied by the focused foundation tests. Sandcovery transfer/runtime behavior, real-data provenance, independent LLM auditor behavior, and end-to-end agent/API tests remain unverified.
 
 ## 8. Review status
 
-This document is the proposed authoritative architecture specification for review. It incorporates the original nine-role, two-supervisor and four-service catalog, preserves all seven mandatory correction sections, and maps the requirements to planned modules, responsibilities, Pydantic contracts, dependencies, implementation order, and test evidence. It does not claim that any newly specified architecture requirement is implemented. Phase 1B must not begin until this specification is reviewed and accepted and the unresolved source contracts above are addressed.
+This is the authoritative architecture specification. It preserves the original nine-role, two-supervisor and four-service catalog and all seven mandatory correction sections. The implementation status above distinguishes the completed shared deterministic foundation from planned roles, integrations, and acceptance tests; the specification itself is not evidence of implementation.

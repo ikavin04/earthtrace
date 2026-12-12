@@ -27,6 +27,14 @@ backend/logs/
 *.swp
 *~
 
+# Generated SQLite persistence files
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-shm
+*.db-wal
+
 # Frontend dependencies and build outputs
 node_modules/
 .next/

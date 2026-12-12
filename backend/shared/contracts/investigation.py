@@ -2,12 +2,50 @@
 
 from datetime import datetime
 from enum import Enum
+import math
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.types import StrictFloat, StrictInt
 
 from .common import utc_datetime
+
+
+def _orientation(first: tuple[float, float], second: tuple[float, float], third: tuple[float, float]) -> float:
+    return (second[0] - first[0]) * (third[1] - first[1]) - (
+        second[1] - first[1]
+    ) * (third[0] - first[0])
+
+
+def _on_segment(
+    first: tuple[float, float],
+    point: tuple[float, float],
+    second: tuple[float, float],
+) -> bool:
+    return (
+        min(first[0], second[0]) <= point[0] <= max(first[0], second[0])
+        and min(first[1], second[1]) <= point[1] <= max(first[1], second[1])
+    )
+
+
+def _segments_intersect(
+    first_start: tuple[float, float],
+    first_end: tuple[float, float],
+    second_start: tuple[float, float],
+    second_end: tuple[float, float],
+) -> bool:
+    first_orientation = _orientation(first_start, first_end, second_start)
+    second_orientation = _orientation(first_start, first_end, second_end)
+    third_orientation = _orientation(second_start, second_end, first_start)
+    fourth_orientation = _orientation(second_start, second_end, first_end)
+    if first_orientation * second_orientation < 0 and third_orientation * fourth_orientation < 0:
+        return True
+    return (
+        (first_orientation == 0 and _on_segment(first_start, second_start, first_end))
+        or (second_orientation == 0 and _on_segment(first_start, second_end, first_end))
+        or (third_orientation == 0 and _on_segment(second_start, first_start, second_end))
+        or (fourth_orientation == 0 and _on_segment(second_start, first_end, second_end))
+    )
 
 
 class InvestigationStatus(str, Enum):
@@ -39,24 +77,55 @@ class AreaOfInterest(BaseModel):
 
     @model_validator(mode="after")
     def validate_geometry_shape(self) -> "AreaOfInterest":
-        latitude: list[StrictFloat | StrictInt]
+        pairs = list(zip(self.coordinates[::2], self.coordinates[1::2]))
+        if any(not math.isfinite(float(value)) for value in self.coordinates):
+            raise ValueError("coordinates must be finite")
         if self.geometry_type == "Point":
             if len(self.coordinates) != 2:
                 raise ValueError("Point geometry must contain exactly two coordinates")
         elif self.geometry_type == "BoundingBox":
             if len(self.coordinates) != 4:
                 raise ValueError("BoundingBox geometry must contain exactly four coordinates")
-        elif len(self.coordinates) < 6:
-            raise ValueError("Polygon geometry must contain at least three coordinate pairs")
-        for coordinate in self.coordinates:
-            if not isinstance(coordinate, (int, float)):
-                raise ValueError("coordinates must be numeric")
-            if abs(float(coordinate)) > 180:
-                raise ValueError("coordinate values must be between -180 and 180")
-        if self.geometry_type in {"Point", "Polygon", "BoundingBox"}:
-            latitude = self.coordinates[1::2]
-            if any(abs(float(value)) > 90 for value in latitude):
-                raise ValueError("latitude values must be between -90 and 90")
+            min_x, min_y, max_x, max_y = self.coordinates
+            if min_x >= max_x or min_y >= max_y:
+                raise ValueError("BoundingBox minimum coordinates must precede maximum coordinates")
+        else:
+            if len(self.coordinates) < 8 or len(self.coordinates) % 2:
+                raise ValueError("Polygon must contain at least four closed coordinate pairs")
+            if pairs[0] != pairs[-1]:
+                raise ValueError("Polygon ring must be closed")
+            if len(set(pairs[:-1])) < 3:
+                raise ValueError("Polygon ring must contain at least three distinct points")
+            vertices = [(float(x), float(y)) for x, y in pairs[:-1]]
+            edge_count = len(vertices)
+            for first_index in range(edge_count):
+                first_start = vertices[first_index]
+                first_end = vertices[(first_index + 1) % edge_count]
+                for second_index in range(first_index + 1, edge_count):
+                    if second_index in {
+                        first_index,
+                        (first_index + 1) % edge_count,
+                    } or (second_index + 1) % edge_count == first_index:
+                        continue
+                    second_start = vertices[second_index]
+                    second_end = vertices[(second_index + 1) % edge_count]
+                    if _segments_intersect(
+                        first_start,
+                        first_end,
+                        second_start,
+                        second_end,
+                    ):
+                        raise ValueError("Polygon ring must not self-intersect")
+            if sum(
+                vertices[index][0] * vertices[(index + 1) % edge_count][1]
+                - vertices[(index + 1) % edge_count][0] * vertices[index][1]
+                for index in range(edge_count)
+            ) == 0:
+                raise ValueError("Polygon ring must enclose a non-zero area")
+
+        if self.coordinate_reference_system in {"EPSG:4326", "WGS84"}:
+            if any(abs(float(x)) > 180 or abs(float(y)) > 90 for x, y in pairs):
+                raise ValueError("geographic coordinates must use longitude and latitude ranges")
         return self
 
 

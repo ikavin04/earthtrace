@@ -17,7 +17,10 @@ from .approval import (
 from .audit import AuditActorType, AuditEvent, AuditEventType
 from .common import utc_datetime
 from .errors import StandardError
+from .human_review import HumanReviewDecision, HumanReviewOutcome
 from .evidence import (
+    EvidenceRelationship,
+    EvidenceRelationshipType,
     EvidenceRecord,
     EvidenceType,
     EvidenceVerificationStatus,
@@ -39,6 +42,21 @@ from .workload import (
     WorkloadOutputMetadata,
     WorkloadProvenance,
 )
+from .workflow import (
+    InvestigationStateSnapshot,
+    InvestigationTransitionRecord,
+    InvestigationTransitionRequest,
+)
+from .validation import (
+    ApprovalCheck,
+    ClaimType,
+    MaterialClaim,
+    ValidationFinding,
+    ValidationReport,
+    ValidationRequest,
+    ValidationSeverity,
+    ValidationStatus,
+)
 
 __all__ = [
     "AgentError",
@@ -47,6 +65,7 @@ __all__ = [
     "AgentOutputEnvelope",
     "AgentResponsibility",
     "ApprovalContract",
+    "ApprovalCheck",
     "ApprovalDecision",
     "AuditActorType",
     "AuditEvent",
@@ -55,14 +74,23 @@ __all__ = [
     "CanonicalAction",
     "DataDesignation",
     "EvidenceRecord",
+    "EvidenceRelationship",
+    "EvidenceRelationshipType",
     "EvidenceType",
     "EvidenceVerificationStatus",
     "ExecutionEnvironment",
     "ExecutionMetadata",
     "InvestigationCreateInput",
+    "HumanReviewDecision",
+    "HumanReviewOutcome",
     "InvestigationMetadata",
     "InvestigationScope",
     "InvestigationStatus",
+    "InvestigationStateSnapshot",
+    "InvestigationTransitionRecord",
+    "InvestigationTransitionRequest",
+    "ClaimType",
+    "MaterialClaim",
     "RasterMetadata",
     "SourceProvenance",
     "StandardError",
@@ -71,5 +99,10 @@ __all__ = [
     "WorkloadInputMetadata",
     "WorkloadOutputMetadata",
     "WorkloadProvenance",
+    "ValidationFinding",
+    "ValidationReport",
+    "ValidationRequest",
+    "ValidationSeverity",
+    "ValidationStatus",
     "utc_datetime",
 ]

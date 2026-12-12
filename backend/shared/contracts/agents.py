@@ -1,9 +1,10 @@
 """Common Pydantic agent boundary contracts."""
 
 from enum import Enum
+import re
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from .common import utc_datetime
 
@@ -36,6 +37,27 @@ class AgentError(BaseModel):
     retryable: bool
     component: str = Field(min_length=1, max_length=200)
     details: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("details")
+    @classmethod
+    def reject_secret_fields(cls, details: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        sensitive = re.compile(
+            r"(?:secret|password|credential|api[_-]?key|access[_-]?token|authorization(?:[_-]header)?)$",
+            re.IGNORECASE,
+        )
+
+        def check(value: object) -> None:
+            if isinstance(value, dict):
+                for key, nested in value.items():
+                    if sensitive.search(key):
+                        raise ValueError("agent error details must not contain secret-bearing fields")
+                    check(nested)
+            elif isinstance(value, list):
+                for nested in value:
+                    check(nested)
+
+        check(details)
+        return details
 
 
 class ExecutionMetadata(BaseModel):

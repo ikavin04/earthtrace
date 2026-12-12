@@ -40,6 +40,7 @@ from shared.contracts import (
 
 
 UTC_NOW = datetime.now(timezone.utc)
+INVESTIGATION_ID = uuid4()
 
 
 def investigation_scope() -> InvestigationScope:
@@ -139,6 +140,7 @@ class EvidenceContractTests(unittest.TestCase):
         for evidence_type in EvidenceType:
             record = EvidenceRecord(
                 evidence_id=uuid4(),
+                investigation_id=INVESTIGATION_ID,
                 evidence_type=evidence_type,
                 provenance=source_provenance(),
                 observation_or_exact_text="A source-anchored observation or document text.",
@@ -149,6 +151,7 @@ class EvidenceContractTests(unittest.TestCase):
     def test_missing_and_conflicting_evidence_representation(self) -> None:
         missing = EvidenceRecord(
             evidence_id=uuid4(),
+            investigation_id=INVESTIGATION_ID,
             evidence_type=EvidenceType.MISSING,
             provenance=source_provenance(),
             observation_or_exact_text="Official permit record was not available.",
@@ -156,6 +159,7 @@ class EvidenceContractTests(unittest.TestCase):
         )
         conflict = EvidenceRecord(
             evidence_id=uuid4(),
+            investigation_id=INVESTIGATION_ID,
             evidence_type=EvidenceType.CONFLICT,
             provenance=source_provenance(),
             observation_or_exact_text="The sources disagree on the project boundary.",
@@ -169,6 +173,7 @@ class EvidenceContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "MISSING evidence"):
             EvidenceRecord(
                 evidence_id=uuid4(),
+                investigation_id=INVESTIGATION_ID,
                 evidence_type=EvidenceType.MISSING,
                 provenance=source_provenance(),
                 observation_or_exact_text="Missing record.",
@@ -193,6 +198,7 @@ class EvidenceContractTests(unittest.TestCase):
     def test_evidence_round_trip_and_extra_fields_rejected(self) -> None:
         record = EvidenceRecord(
             evidence_id=uuid4(),
+            investigation_id=INVESTIGATION_ID,
             evidence_type=EvidenceType.CALC,
             provenance=source_provenance(),
             observation_or_exact_text="Changed pixels: 2.",
@@ -204,11 +210,33 @@ class EvidenceContractTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             EvidenceRecord(
                 evidence_id=uuid4(),
+                investigation_id=INVESTIGATION_ID,
                 evidence_type=EvidenceType.CALC,
                 provenance=source_provenance(),
                 observation_or_exact_text="Secret in record.",
                 verification_status=EvidenceVerificationStatus.VERIFIED,
                 api_key="must fail",
+            )
+
+    def test_hypothesis_cannot_be_promoted_to_verified_and_self_reference_is_invalid(self) -> None:
+        with self.assertRaisesRegex(ValidationError, "cannot be marked as verified"):
+            EvidenceRecord(
+                investigation_id=INVESTIGATION_ID,
+                evidence_type=EvidenceType.HYP,
+                provenance=source_provenance(),
+                observation_or_exact_text="A possible seasonal explanation.",
+                verification_status=EvidenceVerificationStatus.VERIFIED,
+            )
+        evidence_id = uuid4()
+        with self.assertRaisesRegex(ValidationError, "cannot relate to itself"):
+            EvidenceRecord(
+                evidence_id=evidence_id,
+                investigation_id=INVESTIGATION_ID,
+                evidence_type=EvidenceType.OBS,
+                provenance=source_provenance(),
+                observation_or_exact_text="A source-anchored observation.",
+                verification_status=EvidenceVerificationStatus.UNVERIFIED,
+                related_evidence_ids=(evidence_id,),
             )
 
 
@@ -297,6 +325,14 @@ class AgentContractTests(unittest.TestCase):
                 message="Invalid.",
                 retryable=False,
                 component="agent",
+            )
+        with self.assertRaisesRegex(ValidationError, "secret-bearing fields"):
+            AgentError(
+                stable_code="AGENT.FAILURE",
+                message="Safe error text.",
+                retryable=False,
+                component="agent",
+                details={"nested": {"access_token": "must not enter an error"}},
             )
 
 
@@ -501,6 +537,14 @@ class StandardErrorContractTests(unittest.TestCase):
                 retryable=True,
                 component="sandcovery",
                 api_key="must fail",
+            )
+        with self.assertRaisesRegex(ValidationError, "secret-bearing fields"):
+            StandardError(
+                code="SANDBOX.FAILURE",
+                message="Safe error text.",
+                retryable=False,
+                component="sandcovery",
+                details={"api_key": "must not enter an error"},
             )
 
 
