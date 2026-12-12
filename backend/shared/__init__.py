@@ -1,0 +1,1 @@
+"""EarthTrace shared backend contracts."""
