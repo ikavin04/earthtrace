@@ -4,7 +4,15 @@ from datetime import datetime, timezone
 import json
 from uuid import UUID, uuid4
 
+from satellite.remote_workload import (
+    RemoteWorkloadExecutionError,
+    SandcoveryRemoteWorkloadService,
+)
 from services.reliability_supervisor import OperationContext
+from services.wellknown import (
+    DEFAULT_INVESTIGATION_CAPABILITY_NEEDS,
+    WellknownDiscoveryService,
+)
 from shared.contracts import (
     AgentResponsibility,
     AuditActorType,
@@ -12,6 +20,10 @@ from shared.contracts import (
     InvestigationTransitionRequest,
     InvestigationWorkflowRequest,
     InvestigationWorkflowResult,
+    SandcoveryRemoteExecutionRequest,
+    SandcoveryWorkloadExecutionReport,
+    WellknownDiscoveryResult,
+    WellknownRequirementQuery,
 )
 
 from .base import AgentExecutionContext
@@ -42,10 +54,90 @@ class InvestigationOrchestrator:
             return InvestigationWorkflowResult.model_validate(payload)
         return self._execute_graph(request)
 
+    def discover_external_capabilities(
+        self,
+        investigation_id: UUID,
+        queries: tuple[WellknownRequirementQuery, ...] = DEFAULT_INVESTIGATION_CAPABILITY_NEEDS,
+        *,
+        verify_top_status: bool = True,
+    ) -> WellknownDiscoveryResult:
+        """Use Wellknown to discover and verify external capabilities without executing them."""
+        self._context.authorize_tool(
+            role=AgentResponsibility.INVESTIGATION_ORCHESTRATOR,
+            tool_name="wellknown.resolve",
+            investigation_id=investigation_id,
+        )
+        service = self._context.wellknown_service or WellknownDiscoveryService(
+            ledger=self._context.ledger,
+            audit=self._context.audit,
+            security=self._context.security,
+            reliability=self._context.reliability,
+        )
+        return service.discover_investigation_capabilities(
+            investigation_id,
+            queries=queries,
+            verify_top_status=verify_top_status,
+        )
+
+    def execute_remote_manifest_workload(
+        self,
+        request: SandcoveryRemoteExecutionRequest,
+        *,
+        require_human_approval: bool = True,
+    ) -> SandcoveryWorkloadExecutionReport:
+        """Execute an approved, bounded Sandcovery manifest workload and compare with local."""
+        self._context.authorize_tool(
+            role=AgentResponsibility.INVESTIGATION_ORCHESTRATOR,
+            tool_name="sandcovery.execute_workload",
+            investigation_id=request.investigation_id,
+        )
+        snap = self._context.state.get(request.investigation_id)
+        if self._context.is_cancelled(request.investigation_id) or snap.investigation.status in {
+            InvestigationStatus.CANCELLED,
+            InvestigationStatus.COMPLETED,
+            InvestigationStatus.FAILED,
+        }:
+            raise RemoteWorkloadExecutionError(
+                "SANDCOVERY.TERMINAL_OR_CANCELLED",
+                f"Cannot execute remote workload on {snap.investigation.status.value} investigation.",
+                investigation_id=request.investigation_id,
+            )
+        service = self._context.sandcovery_service or SandcoveryRemoteWorkloadService(
+            ledger=self._context.ledger,
+            audit=self._context.audit,
+            approvals=self._context.approvals,
+            security=self._context.security,
+            reliability=self._context.reliability,
+        )
+        return service.execute_and_compare(
+            request,
+            require_human_approval=require_human_approval,
+        )
+
     def _execute_graph(
         self,
         request: InvestigationWorkflowRequest,
     ) -> InvestigationWorkflowResult:
+        wellknown_result: WellknownDiscoveryResult | None = None
+        if request.discover_external_capabilities and not self._context.is_cancelled(
+            request.investigation_id
+        ):
+            snap = self._context.state.get(request.investigation_id)
+            if snap.investigation.status not in {
+                InvestigationStatus.COMPLETED,
+                InvestigationStatus.FAILED,
+                InvestigationStatus.CANCELLED,
+            }:
+                queries = (
+                    request.capability_needs
+                    if request.capability_needs
+                    else DEFAULT_INVESTIGATION_CAPABILITY_NEEDS
+                )
+                wellknown_result = self.discover_external_capabilities(
+                    request.investigation_id,
+                    queries=queries,
+                )
+
         run_id = uuid4()
         initial_state = {
             "run_id": str(run_id),
@@ -73,7 +165,15 @@ class InvestigationOrchestrator:
         snapshot = self._context.state.get(request.investigation_id)
         completed_nodes = tuple(dict.fromkeys(final.get("completed_nodes", [])))
         failed_nodes = tuple(dict.fromkeys(final.get("failed_nodes", [])))
-        evidence_ids = tuple(dict.fromkeys(final.get("evidence_ids", [])))
+        evidence_ids = tuple(
+            dict.fromkeys(
+                [
+                    *final.get("evidence_ids", []),
+                    *(wellknown_result.evidence_ids if wellknown_result else ()),
+                    *(wellknown_result.missing_evidence_ids if wellknown_result else ()),
+                ]
+            )
+        )
         partial_success = bool(completed_nodes and failed_nodes)
 
         return InvestigationWorkflowResult(
@@ -96,6 +196,7 @@ class InvestigationOrchestrator:
             objections=aud.objections if aud else (),
             validation_report=final.get("validation_report"),
             report=rep.report if rep else None,
+            wellknown_discovery=wellknown_result,
             errors=tuple(final.get("errors", [])),
         )
 

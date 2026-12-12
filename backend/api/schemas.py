@@ -19,6 +19,11 @@ from shared.contracts import (
     InvestigationStatus,
     InvestigationWorkflowResult,
     MaterialClaim,
+    RemoteExecutionManifest,
+    SandcoverySpendingPolicy,
+    SandcoveryWorkloadExecutionReport,
+    WellknownDiscoveryResult,
+    WellknownRequirementQuery,
     utc_datetime,
 )
 
@@ -43,6 +48,32 @@ class InvestigationRunAPIRequest(BaseModel):
     action_approval_id: UUID | None = None
     approved_action: CanonicalAction | None = None
     idempotency_key: str | None = Field(default=None, max_length=256)
+    discover_external_capabilities: bool = False
+    capability_needs: tuple[WellknownRequirementQuery, ...] = ()
+
+
+class WellknownDiscoverAPIRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    queries: tuple[WellknownRequirementQuery, ...] = ()
+    verify_top_status: bool = True
+
+
+class SandcoveryExecuteAPIRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    manifest: RemoteExecutionManifest
+    slug: str = Field(default="ec2/2x4", min_length=3, max_length=100)
+    selected_slug: str | None = Field(default=None, min_length=3, max_length=100)
+    ttl_seconds: int = Field(default=180, ge=60, le=300)
+    max_permitted_ttl_seconds: int = Field(default=300, ge=60, le=300)
+    execution_timeout_seconds: int = Field(default=120, ge=10, le=240)
+    max_transfer_bytes: int = Field(default=1024 * 1024, gt=0, le=10 * 1024 * 1024)
+    spending_policy: SandcoverySpendingPolicy = SandcoverySpendingPolicy.FREE_ONLY
+    max_estimated_micro_usd: int | None = Field(default=None, ge=0, le=1_000_000)
+    approval_id: UUID | None = None
+    action_id: UUID | None = None
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=255)
 
 
 class CancelInvestigationRequest(BaseModel):
@@ -128,4 +159,8 @@ __all__ = [
     "InvestigationStateSnapshot",
     "InvestigationWorkflowResult",
     "ReportResponse",
+    "SandcoveryExecuteAPIRequest",
+    "SandcoveryWorkloadExecutionReport",
+    "WellknownDiscoverAPIRequest",
+    "WellknownDiscoveryResult",
 ]

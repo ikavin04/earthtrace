@@ -21,6 +21,8 @@ from .investigation_state import InvestigationStateMachine
 from .persistence import DEFAULT_DATABASE_PATH, SQLiteDatabase
 from .reliability_supervisor import ReliabilitySupervisor
 from .security_policy_supervisor import SecurityPolicySupervisor
+from .wellknown import WellknownDiscoveryService
+from satellite.remote_workload import SandcoveryRemoteWorkloadService
 
 
 class EarthTraceFoundation:
@@ -31,6 +33,9 @@ class EarthTraceFoundation:
         database_path: str | Path | None = None,
         *,
         reviewer_authenticator: ReviewerAuthenticator | None = None,
+        wellknown_client_factory: object | None = None,
+        sandcovery_runner_factory: object | None = None,
+        allow_paid_sandcovery: bool = False,
     ) -> None:
         self.database = SQLiteDatabase(database_path or DEFAULT_DATABASE_PATH)
         self.audit = AuditEventService(self.database)
@@ -54,6 +59,32 @@ class EarthTraceFoundation:
             database=self.database,
             audit=self.audit,
             approval_service=self.approvals,
+        )
+        wellknown_kwargs = (
+            {"client_factory": wellknown_client_factory}
+            if wellknown_client_factory is not None
+            else {}
+        )
+        self.wellknown = WellknownDiscoveryService(
+            ledger=self.ledger,
+            audit=self.audit,
+            security=self.security,
+            reliability=self.reliability,
+            **wellknown_kwargs,
+        )
+        sandcovery_kwargs: dict[str, object] = (
+            {"runner_factory": sandcovery_runner_factory}
+            if sandcovery_runner_factory is not None
+            else {}
+        )
+        sandcovery_kwargs["allow_paid_policies"] = allow_paid_sandcovery
+        self.sandcovery = SandcoveryRemoteWorkloadService(
+            ledger=self.ledger,
+            audit=self.audit,
+            approvals=self.approvals,
+            security=self.security,
+            reliability=self.reliability,
+            **sandcovery_kwargs,
         )
 
     def create_investigation(

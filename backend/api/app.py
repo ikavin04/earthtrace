@@ -10,12 +10,14 @@ from fastapi.responses import JSONResponse
 from agents.base import AgentExecutionContext
 from agents.investigation_orchestrator import InvestigationOrchestrator
 from evidence.ledger import EvidenceLedgerError
+from satellite.remote_workload import RemoteWorkloadExecutionError
 from services.approval import ApprovalServiceError
 from services.foundation import EarthTraceFoundation
 from services.human_review import HumanReviewError
 from services.investigation_state import InvestigationStateError
 from services.reliability_supervisor import ReliabilityError
 from services.security_policy_supervisor import SecurityPolicyError
+from services.wellknown import DEFAULT_INVESTIGATION_CAPABILITY_NEEDS, WellknownError
 from shared.contracts import (
     AuditActorType,
     ClaimType,
@@ -29,6 +31,7 @@ from shared.contracts import (
     InvestigationWorkflowRequest,
     InvestigationWorkflowResult,
     MaterialClaim,
+    SandcoveryRemoteExecutionRequest,
     SatelliteSearchRequest,
     ValidationRequest,
 )
@@ -44,6 +47,10 @@ from .schemas import (
     InvestigationProgressResponse,
     InvestigationRunAPIRequest,
     ReportResponse,
+    SandcoveryExecuteAPIRequest,
+    SandcoveryWorkloadExecutionReport,
+    WellknownDiscoverAPIRequest,
+    WellknownDiscoveryResult,
 )
 
 
@@ -69,6 +76,8 @@ def create_app(
             reliability=foundation.reliability,
             security=foundation.security,
             data_directory=resolved_dir,
+            wellknown_service=foundation.wellknown,
+            sandcovery_service=foundation.sandcovery,
         )
     )
 
@@ -211,6 +220,8 @@ def create_app(
                 action_approval_id=body.action_approval_id,
                 approved_action=body.approved_action,
                 idempotency_key=body.idempotency_key,
+                discover_external_capabilities=body.discover_external_capabilities,
+                capability_needs=body.capability_needs,
             )
             return active_orchestrator.run(wf_req)
         except ValueError as exc:
@@ -409,6 +420,107 @@ def create_app(
             raise HTTPException(status_code=status, detail=exc.error.model_dump(mode="json")) from exc
         except InvestigationStateError as exc:
             raise HTTPException(status_code=409, detail=exc.error.model_dump(mode="json")) from exc
+
+    @app.post(
+        "/investigations/{investigation_id}/wellknown/discover",
+        response_model=WellknownDiscoveryResult,
+    )
+    def discover_wellknown_capabilities(
+        investigation_id: UUID,
+        body: WellknownDiscoverAPIRequest,
+    ) -> WellknownDiscoveryResult:
+        _check_payload(body.model_dump(mode="json"), investigation_id=investigation_id)
+        try:
+            snap = foundation.state.get(investigation_id)
+        except InvestigationStateError as exc:
+            status = 404 if exc.error.code == "INVESTIGATION.NOT_FOUND" else 500
+            raise HTTPException(status_code=status, detail=exc.error.model_dump(mode="json")) from exc
+        if snap.investigation.status == InvestigationStatus.CANCELLED:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "INVESTIGATION.CANCELLED", "message": "Cannot run discovery on a cancelled investigation."},
+            )
+        queries = body.queries if body.queries else DEFAULT_INVESTIGATION_CAPABILITY_NEEDS
+        try:
+            return active_orchestrator.discover_external_capabilities(
+                investigation_id,
+                queries=queries,
+                verify_top_status=body.verify_top_status,
+            )
+        except SecurityPolicyError as exc:
+            raise HTTPException(status_code=403, detail=exc.error.model_dump(mode="json")) from exc
+        except WellknownError as exc:
+            raise HTTPException(status_code=502, detail=exc.error.model_dump(mode="json")) from exc
+
+    @app.post(
+        "/investigations/{investigation_id}/sandcovery/execute",
+        response_model=SandcoveryWorkloadExecutionReport,
+    )
+    def execute_sandcovery_workload(
+        investigation_id: UUID,
+        body: SandcoveryExecuteAPIRequest,
+    ) -> SandcoveryWorkloadExecutionReport:
+        _check_payload(body.model_dump(mode="json"), investigation_id=investigation_id)
+        try:
+            snap = foundation.state.get(investigation_id)
+        except InvestigationStateError as exc:
+            status = 404 if exc.error.code == "INVESTIGATION.NOT_FOUND" else 500
+            raise HTTPException(status_code=status, detail=exc.error.model_dump(mode="json")) from exc
+        if snap.investigation.status in {
+            InvestigationStatus.CANCELLED,
+            InvestigationStatus.COMPLETED,
+            InvestigationStatus.FAILED,
+        }:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "INVESTIGATION.TERMINAL_OR_CANCELLED",
+                    "message": f"Cannot execute remote workload while investigation is {snap.investigation.status.value}.",
+                },
+            )
+        try:
+            remote_req = SandcoveryRemoteExecutionRequest(
+                investigation_id=investigation_id,
+                manifest=body.manifest,
+                slug=body.slug,
+                selected_slug=body.selected_slug,
+                ttl_seconds=body.ttl_seconds,
+                max_permitted_ttl_seconds=body.max_permitted_ttl_seconds,
+                execution_timeout_seconds=body.execution_timeout_seconds,
+                max_transfer_bytes=body.max_transfer_bytes,
+                spending_policy=body.spending_policy,
+                max_estimated_micro_usd=body.max_estimated_micro_usd,
+                approval_id=body.approval_id,
+                action_id=body.action_id,
+                idempotency_key=body.idempotency_key,
+            )
+            return active_orchestrator.execute_remote_manifest_workload(
+                remote_req,
+                require_human_approval=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except SecurityPolicyError as exc:
+            raise HTTPException(status_code=403, detail=exc.error.model_dump(mode="json")) from exc
+        except ApprovalServiceError as exc:
+            code = exc.error.code
+            status = 409 if "REPLAY" in code or "DISPATCH" in code else 403
+            raise HTTPException(status_code=status, detail=exc.error.model_dump(mode="json")) from exc
+        except RemoteWorkloadExecutionError as exc:
+            code = exc.error.code
+            status = (
+                403
+                if "APPROVAL" in code or code.startswith("COST.")
+                else 409
+                if "CANCELLED" in code or "TERMINAL" in code
+                else 404
+                if "NOT_FOUND" in code
+                else 422
+            )
+            raise HTTPException(status_code=status, detail=exc.error.model_dump(mode="json")) from exc
+        except ReliabilityError as exc:
+            status = 409 if "IDEMPOTENCY" in exc.error.code or "UNCERTAIN" in exc.error.code else 503
+            raise HTTPException(status_code=status, detail=exc.error.model_dump(mode="json")) from exc
 
     @app.get("/investigations/{investigation_id}/report", response_model=ReportResponse)
     def get_report(investigation_id: UUID) -> ReportResponse:

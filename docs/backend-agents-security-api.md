@@ -10,11 +10,12 @@
 | Sentinel-2 Satellite Foundation (`backend/satellite/`) | Implemented & tested | Earth Search STAC + HTTPS COG range retrieval + deterministic NDVI processing + live reproduction verified. |
 | Phase 3 Nine Specialist Responsibilities & LangGraph (`backend/agents/`) | Implemented & tested | All 9 roles integrated in `langgraph.graph.StateGraph` with parallel fan-out, bounded correction, and cancellation. |
 | Phase 4 Reliability & Security Supervisors (`backend/services/reliability_supervisor.py`, `security_policy_supervisor.py`) | Implemented & tested | Retries, circuit breakers, idempotency, partial success, prompt-injection defense, tool allowlists, approval binding. |
-| FastAPI Backend API (`backend/api/app.py`) | Implemented & tested | Typed REST endpoints tested via `TestClient`. |
+| FastAPI Backend API (`backend/api/app.py`) | Implemented & tested | Typed REST endpoints tested via `TestClient`, including Phase 5 Wellknown discovery & Sandcovery execution routes. |
+| Wellknown Network Discovery (`backend/services/wellknown.py`) | Implemented & tested | HTTPS client for `wellknown.network/api/v1` (`/search`, `/resolve`, `/agents/{id}`, `/status`, `/capabilities`), endpoint hygiene, prompt-injection scan, and offline/opt-in live tests. |
+| Sandcovery Remote Workload & Comparator (`backend/satellite/sandcovery_runner.py`, `remote_workload.py`) | Implemented & tested | Bounded `/files` upload/download/delete, stdlib EC2 manifest verification, local-vs-remote comparison (`EXACT_MATCH`/`NUMERICALLY_EQUIVALENT`/`MISMATCH`), approval/idempotency binding, and zero-credit mocks. |
 | External Jurisdiction / Official Records Portals | Adapter interfaces only | `JurisdictionDirectoryAdapter` and `OfficialRecordsAdapter` default to explicit `MISSING`/`UNCERTAIN` when unconfigured; tested with mocks. |
 | Production Identity Provider (OIDC/JWT) | Not implemented | Fails closed unless a trusted `reviewer_authenticator` callback is injected by the host/API boundary. |
 | Optional LLM `LanguageReasoner` | Protocol only | Offline workflow runs deterministically without paid LLM keys; optional `LanguageReasoner` output is treated as untrusted text. |
-| Phase 5 (Sandcovery File Transfer & Wellknown) | Excluded / Not implemented | Existing `sandcovery_runner.py` preserved untouched. |
 | Frontend UI | Not implemented | `frontend/` remains an empty directory. |
 
 ## 2. Architecture & Data Flow
@@ -97,8 +98,11 @@ flowchart TD
 - `GET /investigations/{investigation_id}/objections` — `CONFLICT` / auditor objection records
 - `POST /investigations/{investigation_id}/approvals` — authenticated reviewer approval/rejection (`401` if unauthenticated, `400` if secret-bearing)
 - `POST /investigations/{investigation_id}/human-review` — authenticated `HUMAN` review & optional gated `COMPLETED` transition
+- `POST /investigations/{investigation_id}/wellknown/discover` — query & verify Wellknown capabilities (`OBS`/`TOOL`/`MISSING`, no auto-execution)
+- `POST /investigations/{investigation_id}/sandcovery/execute` — approval-gated bounded Sandcovery file upload, execution, download & local comparison
 - `GET /investigations/{investigation_id}/report` — latest structured 17-section report
 - `GET /investigations/{investigation_id}/audit` — append-only audit trail
+- Full Phase 5 details & commands: see [`phase5-sandcovery-wellknown.md`](./phase5-sandcovery-wellknown.md).
 
 ## 7. Environment Setup, Dependencies & Testing Instructions
 

@@ -103,7 +103,15 @@ DEFAULT_AGENT_TOOL_POLICIES: MappingProxyType[AgentResponsibility, frozenset[str
     MappingProxyType(
         {
             AgentResponsibility.INVESTIGATION_ORCHESTRATOR: frozenset(
-                {"workflow.plan", "workflow.route", "state.transition_validated"}
+                {
+                    "workflow.plan",
+                    "workflow.route",
+                    "state.transition_validated",
+                    "wellknown.search",
+                    "wellknown.resolve",
+                    "wellknown.verify_status",
+                    "sandcovery.execute_workload",
+                }
             ),
             AgentResponsibility.SATELLITE_INTELLIGENCE: frozenset(
                 {"satellite.discover", "satellite.retrieve", "aoi.validate"}
@@ -481,7 +489,13 @@ class SecurityPolicySupervisor:
         redacted = text
         for pattern in _SECRET_VALUE_PATTERNS:
             redacted = pattern.sub("[REDACTED_SECRET]", redacted)
-        for env_name in ("SANDCOVERY_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):
+        for env_name in (
+            "SANDCOVERY_API_KEY",
+            "WELLKNOWN_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GOOGLE_API_KEY",
+        ):
             env_value = os.getenv(env_name, "")
             if env_value and len(env_value) >= 8 and not env_value.startswith("replace_with_"):
                 redacted = redacted.replace(env_value, "[REDACTED_SECRET]")
@@ -505,7 +519,13 @@ class SecurityPolicySupervisor:
             for secret in self._extra_secret_values:
                 if secret in value:
                     return True
-            for env_name in ("SANDCOVERY_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):
+            for env_name in (
+            "SANDCOVERY_API_KEY",
+            "WELLKNOWN_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GOOGLE_API_KEY",
+        ):
                 env_value = os.getenv(env_name, "")
                 if (
                     env_value

@@ -145,6 +145,8 @@ class AgentExecutionContext:
     jurisdiction_adapter: JurisdictionDirectoryAdapter | None = None
     records_adapter: OfficialRecordsAdapter | None = None
     language_reasoner: LanguageReasoner | None = None
+    wellknown_service: object | None = None
+    sandcovery_service: object | None = None
     retry_policy: RetryPolicy = RetryPolicy()
     cancellation_check: Callable[[UUID], bool] | None = None
 

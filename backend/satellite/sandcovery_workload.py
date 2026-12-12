@@ -1,12 +1,19 @@
 """Run and validate EarthTrace's synthetic raster workload in a fresh Sandcovery sandbox."""
 
+import argparse
 import base64
 import json
 import shlex
+import sys
 from pathlib import Path
 from typing import Any
 
-from satellite.sandcovery_runner import DEFAULT_SLUG, SandcoveryExecutionService, SandcoveryError
+from satellite.sandcovery_runner import (
+    DEFAULT_SLUG,
+    SandcoveryError,
+    SandcoveryExecutionService,
+)
+from shared.contracts.phase5 import SandcoverySpendingPolicy
 
 WORKLOAD_PATH = Path(__file__).with_name("change_detection_workload.py")
 EXPECTED_METRICS = {
@@ -65,11 +72,16 @@ def parse_and_validate_stdout(stdout: str) -> dict[str, Any]:
 
 
 def run_synthetic_workload(service: SandcoveryExecutionService | None = None) -> tuple[dict[str, Any], Any]:
+    if service is not None and service.spending_policy != SandcoverySpendingPolicy.FREE_ONLY:
+        raise SandcoveryError(
+            "Legacy synthetic Sandcovery workload permits only FREE_ONLY spending policy."
+        )
     owns_service = service is None
     runner = service or SandcoveryExecutionService(
         slug=DEFAULT_SLUG,
         ttl_seconds=300,
         execution_timeout_seconds=240,
+        spending_policy=SandcoverySpendingPolicy.FREE_ONLY,
     )
     try:
         execution = runner.run(build_synthetic_command())
@@ -84,7 +96,22 @@ def run_synthetic_workload(service: SandcoveryExecutionService | None = None) ->
     return parse_and_validate_stdout(execution.stdout), execution
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Guarded FREE_ONLY synthetic Sandcovery workload CLI.")
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Explicitly opt in to live FREE_ONLY Sandcovery execution (fails closed without verified free capacity).",
+    )
+    args = parser.parse_args(argv)
+    if not args.execute:
+        print(
+            "Refusing unguarded Sandcovery workload CLI execution without explicit --execute opt-in; "
+            "no /estimates or /sandboxes requests were made.",
+            file=sys.stderr,
+        )
+        return 2
+
     try:
         result, execution = run_synthetic_workload()
     except Exception as exc:

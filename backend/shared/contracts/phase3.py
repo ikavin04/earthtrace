@@ -11,6 +11,7 @@ from .approval import CanonicalAction
 from .common import utc_datetime
 from .evidence import EvidenceRecord, EvidenceType
 from .investigation import AreaOfInterest, InvestigationMetadata, InvestigationStatus
+from .phase5 import WellknownDiscoveryResult, WellknownRequirementQuery
 from .satellite import (
     SatelliteAnalysisResult,
     SatelliteObservationPair,
@@ -457,6 +458,8 @@ class InvestigationWorkflowRequest(BaseModel):
     action_approval_id: UUID | None = None
     approved_action: CanonicalAction | None = None
     idempotency_key: str | None = Field(default=None, max_length=256)
+    discover_external_capabilities: bool = False
+    capability_needs: tuple[WellknownRequirementQuery, ...] = ()
 
 
 class InvestigationWorkflowResult(BaseModel):
@@ -481,4 +484,5 @@ class InvestigationWorkflowResult(BaseModel):
     objections: tuple[AuditObjection, ...] = ()
     validation_report: ValidationReport | None = None
     report: InvestigationReport | None = None
+    wellknown_discovery: WellknownDiscoveryResult | None = None
     errors: tuple[AgentError, ...] = ()
