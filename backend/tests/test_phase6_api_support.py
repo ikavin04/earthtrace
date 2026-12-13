@@ -694,6 +694,108 @@ class Phase6BackendSupportTests(unittest.TestCase):
                 self.assertTrue(resolved_real.sha256_integrity_verified)
                 self.assertFalse(resolved_real.cryptographic_signature_verified)
 
+                # Non-satellite Wellknown availability OBS records must not downgrade REAL satellite provenance,
+                # nor pollute satellite acquisition_dates; Wellknown-only returns UNAVAILABLE.
+                wk_probe_dt = (now - timedelta(days=1)).replace(microsecond=0)
+                wellknown_obs = EvidenceRecord(
+                    investigation_id=inv_uuid,
+                    evidence_type=EvidenceType.OBS,
+                    provenance=SourceProvenance(
+                        source="Wellknown Network Availability Index",
+                        source_url="https://wellknown.network/api/v1/agents/env-docs-mcp/status",
+                        retrieval_timestamp=now,
+                        relevant_observation_date=wk_probe_dt,
+                    ),
+                    observation_or_exact_text="Observed Wellknown status live",
+                    structured_result={
+                        "declared": {"name": "Env Docs MCP"},
+                        "derived": {"capabilities": ["env.search"]},
+                        "observed": {"status": "live"},
+                        "trust_verified": False,
+                    },
+                    verification_status=EvidenceVerificationStatus.UNVERIFIED,
+                )
+                resolved_with_wk = resolve_investigation_provenance((wellknown_obs, obs1_real, obs2_real, calc_real))
+                self.assertEqual(resolved_with_wk.status, AuthoritativeProvenanceStatus.REAL)
+                self.assertNotIn(wk_probe_dt.isoformat(), resolved_with_wk.acquisition_dates)
+                self.assertEqual(
+                    resolve_investigation_provenance((wellknown_obs,)).status,
+                    AuthoritativeProvenanceStatus.UNAVAILABLE,
+                )
+
+                # Unrelated non-satellite OBS without designation preserves conservative UNKNOWN behavior even with REAL
+                unrelated_obs = EvidenceRecord(
+                    investigation_id=inv_uuid,
+                    evidence_type=EvidenceType.OBS,
+                    provenance=SourceProvenance(
+                        source="External Field Note",
+                        source_url="https://example.org/notes/1",
+                        retrieval_timestamp=now,
+                        relevant_observation_date=now,
+                    ),
+                    observation_or_exact_text="Unrelated observation missing designation",
+                    structured_result={"note": "boundary photo"},
+                    verification_status=EvidenceVerificationStatus.UNVERIFIED,
+                )
+                self.assertEqual(
+                    resolve_investigation_provenance((unrelated_obs, obs1_real, obs2_real, calc_real)).status,
+                    AuthoritativeProvenanceStatus.UNKNOWN,
+                )
+
+                # Malformed Wellknown URLs (wrong scheme, wrong path, query, traversal) stay conservative UNKNOWN
+                for bad_wk_url in (
+                    "http://wellknown.network/api/v1/agents/env-docs-mcp/status",
+                    "https://evil-wellknown.network/api/v1/agents/env-docs-mcp/status",
+                    "https://wellknown.network/api/v1/agents/env-docs-mcp",
+                    "https://wellknown.network/api/v1/agents/env-docs-mcp/status?spoof=1",
+                    "https://wellknown.network/api/v1/agents/../other/status",
+                ):
+                    bad_wk = wellknown_obs.model_copy(
+                        update={
+                            "provenance": SourceProvenance(
+                                source="Wellknown Network Availability Index",
+                                source_url=bad_wk_url,
+                                retrieval_timestamp=now,
+                                relevant_observation_date=wk_probe_dt,
+                            )
+                        }
+                    )
+                    self.assertEqual(
+                        resolve_investigation_provenance((bad_wk, obs1_real, obs2_real, calc_real)).status,
+                        AuthoritativeProvenanceStatus.UNKNOWN,
+                    )
+
+                # Incomplete Wellknown structured fields stay conservative UNKNOWN
+                incomplete_wk = wellknown_obs.model_copy(
+                    update={"structured_result": {"declared": {"name": "Env Docs MCP"}, "derived": {}}}
+                )
+                self.assertEqual(
+                    resolve_investigation_provenance((incomplete_wk, obs1_real, obs2_real, calc_real)).status,
+                    AuthoritativeProvenanceStatus.UNKNOWN,
+                )
+
+                # Wellknown record carrying satellite metadata in structured_result or method_and_parameters is NOT excluded
+                wk_with_sat_sr = wellknown_obs.model_copy(
+                    update={
+                        "structured_result": {
+                            **wellknown_obs.structured_result,
+                            "data_designation": "REAL",
+                            "product_id": "S2A_SPOOFED",
+                        }
+                    }
+                )
+                self.assertEqual(
+                    resolve_investigation_provenance((wk_with_sat_sr, obs1_real, obs2_real, calc_real)).status,
+                    AuthoritativeProvenanceStatus.UNKNOWN,
+                )
+                wk_with_sat_mp = wellknown_obs.model_copy(
+                    update={"method_and_parameters": {"stac_provenance": {"stac_item_id": "S2A_SPOOFED"}}}
+                )
+                self.assertEqual(
+                    resolve_investigation_provenance((wk_with_sat_mp, obs1_real, obs2_real, calc_real)).status,
+                    AuthoritativeProvenanceStatus.UNKNOWN,
+                )
+
                 # Missing provenance tag on OBS -> UNKNOWN (never REAL or SYNTHETIC)
                 obs_missing_prov = EvidenceRecord(
                     investigation_id=inv_uuid,

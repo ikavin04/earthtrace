@@ -378,11 +378,58 @@ def _evaluate_obs_authenticity(obs: EvidenceRecord) -> tuple[bool, bool, bool, b
     return url_safe, provider_ok, metadata_ok, retrieval_ok, sha_ok, hashes, conflicts, unknowns
 
 
+def _is_wellknown_availability_obs(obs: EvidenceRecord) -> bool:
+    """Return True strictly for Wellknown registry availability OBS records (non-satellite imagery)."""
+    if obs.provenance.source != "Wellknown Network Availability Index":
+        return False
+    source_url = str(obs.provenance.source_url or "").strip()
+    try:
+        parsed = urlsplit(source_url)
+    except ValueError:
+        return False
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if (
+        parsed.scheme.lower() != "https"
+        or (parsed.hostname or "").lower() != "wellknown.network"
+        or parsed.port is not None
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or ".." in path_parts
+        or len(path_parts) != 5
+        or path_parts[:3] != ["api", "v1", "agents"]
+        or path_parts[4] != "status"
+        or not path_parts[3]
+    ):
+        return False
+
+    sr = obs.structured_result or {}
+    mp = obs.method_and_parameters or {}
+    if not all(isinstance(sr.get(k), dict) for k in ("declared", "derived", "observed")):
+        return False
+    satellite_keys = (
+        "data_designation",
+        "product_id",
+        "collection",
+        "stac_provenance",
+        "retrieved_assets",
+        "acquired_at",
+        "sensor_type",
+        "provider",
+    )
+    return not any(k in sr or k in mp for k in satellite_keys)
+
+
 def resolve_investigation_provenance(
     records: Sequence[EvidenceRecord],
 ) -> AuthoritativeProvenanceSummary:
     """Resolve authoritative data designation strictly from persisted backend evidence chain."""
-    obs_records = [r for r in records if r.evidence_type == EvidenceType.OBS]
+    obs_records = [
+        r
+        for r in records
+        if r.evidence_type == EvidenceType.OBS and not _is_wellknown_availability_obs(r)
+    ]
     calc_records = [r for r in records if r.evidence_type == EvidenceType.CALC]
     obs_by_id = {r.evidence_id: r for r in obs_records}
 
