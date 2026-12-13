@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
+from services.provenance import resolve_investigation_provenance
 from shared.contracts import (
     AgentOutputEnvelope,
     AgentResponsibility,
@@ -73,6 +74,7 @@ def run_investigation_report_planner(
         missing_records = [r for r in records if r.evidence_type == EvidenceType.MISSING]
         conflict_records = [r for r in records if r.evidence_type == EvidenceType.CONFLICT]
         human_records = [r for r in records if r.evidence_type == EvidenceType.HUMAN]
+        authoritative_provenance = resolve_investigation_provenance(records)
 
         conclusion = _determine_cautious_conclusion(
             agent_input=agent_input,
@@ -163,7 +165,7 @@ def run_investigation_report_planner(
             geospatial_methodology=(
                 f"Method={analysis.method}, threshold={analysis.ndvi_change_threshold}, "
                 f"CRS={analysis.raster.crs}, dimensions={analysis.raster.width}x{analysis.raster.height}, "
-                f"data_designation={analysis.data_designation.value}, "
+                f"data_designation={authoritative_provenance.status.value}, "
                 f"cloud_mask_status={analysis.cloud_mask_status.value}."
                 if analysis is not None
                 else "Geospatial calculation did not run or failed."
@@ -227,7 +229,7 @@ def run_investigation_report_planner(
                 else "Missing or incomplete satellite observations limit evidentiary confidence."
             ),
             confidence_assessment=(
-                f"Data designation={analysis.data_designation.value if analysis else 'N/A'}; "
+                f"Data designation={authoritative_provenance.status.value} ({authoritative_provenance.reason}); "
                 f"validation={agent_input.validation_report.status.value if agent_input.validation_report else 'PENDING'}; "
                 f"human_review_count={len(human_records)}. "
                 "No automatic illegality or deforestation conclusion is permitted."

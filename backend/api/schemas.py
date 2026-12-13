@@ -1,13 +1,16 @@
 """Typed FastAPI request and response contracts."""
 
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from services.provenance import AuthoritativeProvenanceStatus, AuthoritativeProvenanceSummary
 from shared.contracts import (
     ApprovalContract,
     ApprovalDecision,
+    AreaOfInterest,
     AuditEvent,
     CanonicalAction,
     DataDesignation,
@@ -40,7 +43,7 @@ class InvestigationRunAPIRequest(BaseModel):
     minimum_valid_pixel_fraction: float = Field(default=0.5, gt=0, le=1)
     require_cloud_mask: bool = True
     allow_reprojection: bool = False
-    data_designation: DataDesignation = DataDesignation.SYNTHETIC
+    data_designation: DataDesignation | None = None
     context_signals: tuple[EnvironmentalContextSignal, ...] = ()
     proposed_claims: tuple[MaterialClaim, ...] = ()
     correction_max_iterations: int = Field(default=2, ge=0, le=5)
@@ -81,6 +84,14 @@ class CancelInvestigationRequest(BaseModel):
 
     actor: str = Field(min_length=1, max_length=200)
     reason: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("actor", "reason")
+    @classmethod
+    def require_non_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("must not be empty or whitespace")
+        return cleaned
 
 
 class ApprovalSubmissionRequest(BaseModel):
@@ -127,6 +138,7 @@ class EvidenceListResponse(BaseModel):
     investigation_id: UUID
     count: int
     records: tuple[EvidenceRecord, ...]
+    provenance: AuthoritativeProvenanceSummary | None = None
 
 
 class AuditListResponse(BaseModel):
@@ -143,16 +155,139 @@ class ReportResponse(BaseModel):
     investigation_id: UUID
     report_evidence_id: UUID
     report: dict[str, object]
+    provenance: AuthoritativeProvenanceSummary | None = None
+
+
+class HealthStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    database_ok: bool
+    schema_version: int
+    reviewer_authenticator_configured: bool
+
+
+class SettingsStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    auth_mode: str
+    oidc_jwt_implemented: bool
+    reviewer_authenticator_configured: bool
+    sandcovery_default_policy: str
+    allow_paid_sandcovery: bool
+    supported_satellite_indices: tuple[str, ...]
+    unsupported_modalities: tuple[str, ...]
+    jurisdiction_adapter_mode: str
+    official_records_adapter_mode: str
+    max_request_bytes: int
+    cors_origins: tuple[str, ...]
+
+
+class AOIValidateAPIRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    area_of_interest: AreaOfInterest | None = None
+    geojson: dict[str, Any] | None = None
+    crs: str = Field(default="EPSG:4326", min_length=1, max_length=128)
+    maximum_area_km2: float = Field(default=25.0, gt=0, le=500.0)
+
+
+class AOIValidateAPIResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    valid: bool
+    area_of_interest: AreaOfInterest | None = None
+    geojson_geometry: dict[str, Any] | None = None
+    area_km2: float | None = None
+    supports_satellite_raster_analysis: bool = False
+    error_code: str | None = None
+    message: str
+
+
+class InvestigationListItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    investigation: InvestigationMetadata
+    version: int
+    evidence_count: int
+    observation_count: int
+    change_count: int
+    conflict_count: int
+    latest_activity_at: utc_datetime
+    potential_change_percent: float | None = None
+    potential_change_area_m2: float | None = None
+    data_designation: DataDesignation | None = None
+    provenance: AuthoritativeProvenanceSummary | None = None
+    review_status: str
+    has_report: bool
+
+
+class InvestigationListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    count: int
+    items: tuple[InvestigationListItem, ...]
+
+
+class ApprovalRecordWithExecution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approval: ApprovalContract
+    action_type: str
+    canonical_parameters: dict[str, object]
+    execution_status: str
+    execution_error_code: str | None = None
+
+
+class ApprovalListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    investigation_id: UUID
+    count: int
+    records: tuple[ApprovalRecordWithExecution, ...]
+    pending_actions: tuple[CanonicalAction, ...] = ()
+
+
+class SandcoveryExecutionLogEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: str
+    sandbox_id: str | None = None
+    provider: str | None = None
+    exit_code: int | None = None
+    execution_status: str
+    cleanup_status: str
+    duration_seconds: float | None = None
+
+
+class SandcoveryExecutionLogResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    default_spending_policy: str
+    allow_paid_sandcovery: bool
+    live_verification_status: str
+    legacy_log_disclaimer: str
+    count: int
+    entries: tuple[SandcoveryExecutionLogEntry, ...]
 
 
 __all__ = [
+    "AOIValidateAPIRequest",
+    "AOIValidateAPIResponse",
     "ApprovalContract",
+    "ApprovalListResponse",
+    "ApprovalRecordWithExecution",
     "ApprovalSubmissionRequest",
     "AuditListResponse",
+    "AuthoritativeProvenanceStatus",
+    "AuthoritativeProvenanceSummary",
     "CancelInvestigationRequest",
     "EvidenceListResponse",
+    "HealthStatusResponse",
     "HumanReviewSubmissionRequest",
     "HumanReviewSubmissionResponse",
+    "InvestigationListItem",
+    "InvestigationListResponse",
     "InvestigationMetadata",
     "InvestigationProgressResponse",
     "InvestigationRunAPIRequest",
@@ -160,7 +295,10 @@ __all__ = [
     "InvestigationWorkflowResult",
     "ReportResponse",
     "SandcoveryExecuteAPIRequest",
+    "SandcoveryExecutionLogEntry",
+    "SandcoveryExecutionLogResponse",
     "SandcoveryWorkloadExecutionReport",
+    "SettingsStatusResponse",
     "WellknownDiscoverAPIRequest",
     "WellknownDiscoveryResult",
 ]

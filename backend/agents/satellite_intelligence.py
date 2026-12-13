@@ -7,11 +7,16 @@ from uuid import UUID
 from satellite.aoi import validate_aoi
 from satellite.errors import SatelliteServiceError
 from satellite.selection import select_observation_pair
+from services.provenance import (
+    build_observation_provenance_payload,
+    validate_real_observation_authenticity,
+)
 from shared.contracts import (
     AgentOutputEnvelope,
     AgentResponsibility,
     AuditActorType,
     AuditEventType,
+    DataDesignation,
     EvidenceRecord,
     EvidenceType,
     EvidenceVerificationStatus,
@@ -123,6 +128,19 @@ def run_satellite_intelligence(
                             retrieved_at=retrieved.retrieved_at,
                         )
                     )
+                if agent_input.data_designation == DataDesignation.REAL:
+                    authentic, auth_reason = validate_real_observation_authenticity(obs, obs_assets)
+                    if not authentic:
+                        raise SatelliteServiceError(
+                            "SATELLITE.PROVENANCE_INVALID",
+                            auth_reason,
+                            investigation_id=investigation_id,
+                        )
+                prov_payload = build_observation_provenance_payload(
+                    obs,
+                    obs_assets,
+                    data_designation=agent_input.data_designation,
+                )
                 red_asset = next(a for a in obs_assets if a.band == "red")
                 observation_records.append(
                     EvidenceRecord(
@@ -139,6 +157,7 @@ def run_satellite_intelligence(
                             f"acquired {obs.acquired_at.isoformat()} for AOI ({area_km2:.4f} km^2)."
                         ),
                         method_and_parameters={
+                            "data_designation": agent_input.data_designation.value,
                             "collection": obs.collection,
                             "sensor_type": obs.sensor_type.value,
                             "cloud_cover_percent": obs.cloud_cover_percent,
@@ -147,8 +166,10 @@ def run_satellite_intelligence(
                             ),
                             "bands_retrieved": list(bands),
                             "sha256_by_band": {a.band: a.sha256 for a in obs_assets},
+                            "stac_provenance": prov_payload,
                         },
                         structured_result={
+                            "data_designation": agent_input.data_designation.value,
                             "provider": obs.provider,
                             "collection": obs.collection,
                             "product_id": obs.product_id,
@@ -156,6 +177,12 @@ def run_satellite_intelligence(
                             "acquired_at": obs.acquired_at.isoformat(),
                             "cloud_cover_percent": obs.cloud_cover_percent,
                             "retrieved_bands": list(bands),
+                            "stac_provenance": {
+                                k: v
+                                for k, v in prov_payload.items()
+                                if k in {"stac_endpoint", "stac_item_id", "stac_collection", "stac_datetime", "stac_asset_hrefs"}
+                            },
+                            "retrieved_assets": prov_payload["retrieved_assets"],
                         },
                         verification_status=EvidenceVerificationStatus.UNVERIFIED,
                     )

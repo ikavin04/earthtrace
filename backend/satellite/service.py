@@ -13,6 +13,10 @@ from uuid import UUID, uuid4, uuid5
 from rasterio.crs import CRS
 
 from evidence.ledger import EvidenceLedger
+from services.provenance import (
+    build_observation_provenance_payload,
+    validate_real_observation_authenticity,
+)
 from shared.contracts import (
     DataDesignation,
     EvidenceRecord,
@@ -103,6 +107,18 @@ class SatelliteExecutionService:
                 pair = select_observation_pair(observations, request)
                 selected_provider = pair.earlier.provider
                 assets = self._retrieve_assets(pair, request, retriever, str(run_id))
+                if self._data_designation == DataDesignation.REAL:
+                    for obs in (pair.earlier, pair.later):
+                        obs_assets = tuple(
+                            a for a in assets if a.observation.observation_id == obs.observation_id
+                        )
+                        authentic, auth_reason = validate_real_observation_authenticity(obs, obs_assets)
+                        if not authentic:
+                            raise SatelliteServiceError(
+                                "SATELLITE.PROVENANCE_INVALID",
+                                auth_reason,
+                                investigation_id=request.investigation_id,
+                            )
                 output_path = self._data_directory / str(run_id) / "changed_pixels.tif"
                 analysis = self._processor.process(
                     pair=pair,
@@ -212,6 +228,10 @@ class SatelliteExecutionService:
                     if asset.observation.observation_id == observation.observation_id
                     and asset.band == "red"
                 ),
+                obs_assets=tuple(
+                    asset for asset in assets if asset.observation.observation_id == observation.observation_id
+                ),
+                data_designation=self._data_designation,
             )
             for observation in (pair.earlier, pair.later)
         )
@@ -258,7 +278,15 @@ def _observation_evidence(
     observation: SatelliteObservation,
     investigation_id: UUID,
     retrieved_at: datetime,
+    *,
+    obs_assets: tuple[RetrievedAsset, ...] = (),
+    data_designation: DataDesignation = DataDesignation.SYNTHETIC,
 ) -> EvidenceRecord:
+    prov_payload = build_observation_provenance_payload(
+        observation,
+        obs_assets,
+        data_designation=data_designation,
+    )
     return EvidenceRecord(
         investigation_id=investigation_id,
         evidence_type=EvidenceType.OBS,
@@ -273,6 +301,7 @@ def _observation_evidence(
             f"{observation.acquired_at.isoformat()}."
         ),
         method_and_parameters={
+            "data_designation": data_designation.value,
             "collection": observation.collection,
             "cloud_cover_percent": observation.cloud_cover_percent,
             "scene_cloud_cover_note": (
@@ -281,8 +310,10 @@ def _observation_evidence(
             "spatial_resolution_m": observation.spatial_resolution_m,
             "processing_baseline": observation.processing_baseline,
             "product_version": observation.product_version,
+            "stac_provenance": prov_payload,
         },
         structured_result={
+            "data_designation": data_designation.value,
             "provider": observation.provider,
             "collection": observation.collection,
             "product_id": observation.product_id,
@@ -292,6 +323,12 @@ def _observation_evidence(
             "assets": {
                 band: str(asset.href) for band, asset in observation.assets.items()
             },
+            "stac_provenance": {
+                k: v
+                for k, v in prov_payload.items()
+                if k in {"stac_endpoint", "stac_item_id", "stac_collection", "stac_datetime", "stac_asset_hrefs"}
+            },
+            "retrieved_assets": prov_payload["retrieved_assets"],
         },
         verification_status=EvidenceVerificationStatus.UNVERIFIED,
     )

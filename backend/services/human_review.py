@@ -60,7 +60,7 @@ class HumanReviewService:
         self._database = database
         self._reviewer_authenticator = reviewer_authenticator
 
-    def record_decision(self, decision: HumanReviewDecision) -> EvidenceRecord:
+    def authenticate_reviewer(self, decision: HumanReviewDecision) -> None:
         if self._reviewer_authenticator is None:
             self._record_authentication_failure(decision, "AUTHENTICATOR_UNAVAILABLE")
             raise HumanReviewError(
@@ -84,6 +84,9 @@ class HumanReviewService:
                 "The reviewer identity is not authenticated; the decision was not recorded.",
                 decision.investigation_id,
             )
+
+    def record_decision(self, decision: HumanReviewDecision) -> EvidenceRecord:
+        self.authenticate_reviewer(decision)
 
         evidence_id = decision.evidence_id
         evidence = EvidenceRecord(

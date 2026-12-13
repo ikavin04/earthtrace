@@ -968,8 +968,8 @@ class FastAPIBackendTests(unittest.TestCase):
                         "end_date": "2024-01-01T00:00:00Z",
                     },
                 )
-                self.assertTrue(reran.json()["cancelled"])
-                self.assertEqual(reran.json()["final_state"], "CANCELLED")
+                self.assertEqual(reran.status_code, 409)
+                self.assertEqual(reran.json()["detail"]["code"], "INVESTIGATION.TERMINAL_STATE")
 
                 # Re-running COMPLETED investigation returns 409 Conflict
                 completed_rerun = client.post(

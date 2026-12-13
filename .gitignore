@@ -44,6 +44,7 @@ coverage/
 dist/
 build/
 .turbo/
+*.tsbuildinfo
 
 # IDE and operating system files
 .idea/
